@@ -708,7 +708,7 @@ dependencies = [
 
 [[package]]
 name = "dsh-acp"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-http",
