@@ -93,6 +93,12 @@ preserved for ACP v1.
 - Provider switching is accepted by the ACP compatibility surface, but deep
   runtime provider reconfiguration remains limited by what the pinned DSH SDK
   profile exposes.
+- A client-supplied `systemPrompt` is stored in the ACP projection but not
+  injected into DSH's own prompt assembly, which owns the model-visible system
+  prompt. `--system-prompt` is applied to the pinned runtime's persona suffix.
+- The per-session `network`/`web_fetch` option is recorded for compatibility,
+  but the pinned runtime owns web access. Disable it for the whole launch with
+  `--disable-web`.
 - Prompt suggestions are disabled on the DSH execution path because the pinned
   runtime has no native suggestion service.
 - DSH tool events expose generic lifecycle data and text content. Rich

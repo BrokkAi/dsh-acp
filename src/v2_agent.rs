@@ -517,16 +517,9 @@ impl V2Harness {
             );
         }
         let before = self.base.auth_status().await;
-        if let Err(error) = self
-            .base
-            .dsh
-            .get()
-            .await?
-            .request("dsh/provider/disable", json!({}))
-            .await
-        {
-            return responder.respond_with_error(error);
-        }
+        // The runtime child keeps its launch credential: removing it there
+        // would make a later `authenticate` unable to restore it, and every
+        // prompt path checks this connection's flag before opening a turn.
         self.base.provider.write().await.enabled = false;
         responder.respond(DisableProviderResponse::new())?;
         self.announce_auth_status(&before, &connection).await
@@ -570,26 +563,34 @@ impl V2Harness {
             .open_dsh_session(&runtime.snapshot().await, false)
             .await
         {
-            let _ = self.base.store.delete(&runtime.snapshot().await.id).await;
+            let id = runtime.snapshot().await.id;
+            let _ = self.base.close_dsh_session(&id).await;
+            let _ = self.base.store.delete(&id).await;
             return responder.respond_with_error(error);
         }
         if let Err(error) = self
             .attach_mcp(&runtime, &request.mcp_servers, &connection)
             .await
         {
-            let _ = self.base.store.delete(&runtime.snapshot().await.id).await;
+            let id = runtime.snapshot().await.id;
+            let _ = self.base.close_dsh_session(&id).await;
+            let _ = self.base.store.delete(&id).await;
             return responder.respond_with_error(error);
         }
         if !request.config_options.is_empty() {
             self.apply_initial_config(&runtime, &request.config_options)
                 .await;
             if let Err(error) = self.base.store.save(&runtime).await {
-                let _ = self.base.store.delete(&runtime.snapshot().await.id).await;
+                let id = runtime.snapshot().await.id;
+                let _ = self.base.close_dsh_session(&id).await;
+                let _ = self.base.store.delete(&id).await;
                 return responder.respond_with_error(error);
             }
         }
         if let Err(error) = self.base.sync_dsh_config(&runtime.snapshot().await).await {
-            let _ = self.base.store.delete(&runtime.snapshot().await.id).await;
+            let id = runtime.snapshot().await.id;
+            let _ = self.base.close_dsh_session(&id).await;
+            let _ = self.base.store.delete(&id).await;
             return responder.respond_with_error(error);
         }
         let record = runtime.snapshot().await;
@@ -746,18 +747,34 @@ impl V2Harness {
             .attach_mcp(&runtime, &request.mcp_servers, &connection)
             .await
         {
+            let _ = self
+                .base
+                .close_dsh_session(&runtime.snapshot().await.id)
+                .await;
             return responder.respond_with_error(error);
         }
         instructions.install(&mut runtime.state.lock().await.record);
         if let Err(error) = self.base.store.refresh_workspace(&runtime).await {
+            let _ = self
+                .base
+                .close_dsh_session(&runtime.snapshot().await.id)
+                .await;
             return responder.respond_with_error(error);
         }
         self.apply_initial_config(&runtime, &request.config_options)
             .await;
         if let Err(error) = self.base.sync_dsh_config(&runtime.snapshot().await).await {
+            let _ = self
+                .base
+                .close_dsh_session(&runtime.snapshot().await.id)
+                .await;
             return responder.respond_with_error(error);
         }
         if let Err(error) = self.base.store.save(&runtime).await {
+            let _ = self
+                .base
+                .close_dsh_session(&runtime.snapshot().await.id)
+                .await;
             return responder.respond_with_error(error);
         }
         let record = runtime.snapshot().await;
@@ -868,6 +885,7 @@ impl V2Harness {
             Err(error) => Err(error),
         };
         if let Err(error) = fork {
+            let _ = self.base.close_dsh_session(&runtime_id).await;
             let _ = self.base.store.delete(&runtime_id).await;
             return responder.respond_with_error(error);
         }
@@ -892,6 +910,7 @@ impl V2Harness {
             refresh
         };
         if let Err(error) = refresh {
+            let _ = self.base.close_dsh_session(&runtime_id).await;
             let _ = self.base.store.delete(&runtime_id).await;
             return responder.respond_with_error(error);
         }
@@ -899,16 +918,19 @@ impl V2Harness {
             .attach_mcp(&runtime, &request.mcp_servers, &connection)
             .await
         {
+            let _ = self.base.close_dsh_session(&runtime_id).await;
             let _ = self.base.store.delete(&runtime_id).await;
             return responder.respond_with_error(error);
         }
         self.apply_initial_config(&runtime, &request.config_options)
             .await;
         if let Err(error) = self.base.sync_dsh_config(&runtime.snapshot().await).await {
+            let _ = self.base.close_dsh_session(&runtime_id).await;
             let _ = self.base.store.delete(&runtime_id).await;
             return responder.respond_with_error(error);
         }
         if let Err(error) = self.base.store.save(&runtime).await {
+            let _ = self.base.close_dsh_session(&runtime_id).await;
             let _ = self.base.store.delete(&runtime_id).await;
             return responder.respond_with_error(error);
         }
@@ -1256,8 +1278,9 @@ impl V2Harness {
             Ok(runtime) => runtime,
             Err(error) => return responder.respond_with_error(error),
         };
-        {
+        let mode_before = {
             let mut state = runtime.state.lock().await;
+            let mode_before = state.record.config.mode.clone();
             if let Err(error) = apply_config(
                 &mut state.record,
                 request.config_id.to_string().as_str(),
@@ -1267,7 +1290,8 @@ impl V2Harness {
                 return responder.respond_with_error(error);
             }
             state.record.touch();
-        }
+            mode_before
+        };
         let record = runtime.snapshot().await;
         if let Err(error) = self
             .base
@@ -1285,6 +1309,20 @@ impl V2Harness {
                 }),
             )
             .await
+        {
+            return responder.respond_with_error(error);
+        }
+        if record.config.mode != mode_before
+            && let Err(error) = self
+                .base
+                .dsh
+                .get()
+                .await?
+                .request(
+                    "dsh/session/set_mode",
+                    json!({"sessionId": record.id, "modeId": record.config.mode}),
+                )
+                .await
         {
             return responder.respond_with_error(error);
         }
@@ -1403,6 +1441,16 @@ impl V2Harness {
                 prompt_seq,
             )
         };
+        if !starts_work
+            && let Err(error) = self
+                .steer_dsh(&request.session_id, prompt_blocks.clone())
+                .await
+        {
+            let mut state = runtime.state.lock().await;
+            state.record.pending_steering.pop();
+            state.prompt_seq = state.prompt_seq.saturating_sub(1);
+            return responder.respond_with_error(error);
+        }
         if let Err(error) = self.base.store.save(&runtime).await {
             let mut state = runtime.state.lock().await;
             if let Some(message_index) = message_index {
@@ -1477,6 +1525,30 @@ impl V2Harness {
         Ok(())
     }
 
+    /// Hands an already accepted prompt to the running DSH turn. ACP v2
+    /// accepts a prompt or a steering message while a turn is running, and
+    /// DSH owns the turn's message inbox, so the message is only on the
+    /// client's screen until this reaches the runtime.
+    async fn steer_dsh(
+        &self,
+        session_id: &v2::SessionId,
+        content_blocks: Value,
+    ) -> Result<(), Error> {
+        self.base
+            .dsh
+            .get()
+            .await?
+            .request(
+                "dsh/session/steer",
+                json!({
+                    "sessionId": session_id.to_string(),
+                    "contentBlocks": content_blocks,
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
     async fn steering(
         self,
         params: Value,
@@ -1545,6 +1617,9 @@ impl V2Harness {
             .and_then(|value| value.as_array().cloned())
             .unwrap_or_default();
         if is_active {
+            if let Err(error) = self.steer_dsh(&session_id, prompt_blocks.clone()).await {
+                return responder.respond_with_error(error);
+            }
             let (message_id, previous_index, previous_seq) = {
                 let mut state = runtime.state.lock().await;
                 let previous_index = state.record.pending_steering.len();
@@ -1698,6 +1773,27 @@ impl V2Harness {
         cancellation: CancellationToken,
     ) {
         let initial_usage = runtime.snapshot().await.usage;
+        if !self.base.provider.read().await.enabled {
+            let error = Error::auth_required()
+                .data("the DeepSeek provider is disabled for this connection; authenticate first");
+            self.finish_dsh_v2(
+                &runtime,
+                &session_id,
+                StopReason::Error(v2::ErrorStopReason::new().error(Some(v2_error_from(error)))),
+                &initial_usage,
+                &connection,
+            )
+            .await;
+            return;
+        }
+        // A prompt accepted by `session/prompt` starts foreground work; the
+        // client is told at once, not only when the turn turns idle again.
+        runtime.requires_action.store(false, Ordering::Release);
+        let _ = send_update(
+            &connection,
+            &session_id,
+            SessionUpdate::StateUpdate(StateUpdate::Running(RunningStateUpdate::new())),
+        );
         let record = runtime.snapshot().await;
         if let Err(error) = self.base.open_dsh_session(&record, false).await {
             self.finish_dsh_v2(
@@ -1766,15 +1862,35 @@ impl V2Harness {
                 request = requests.recv() => {
                     match request {
                         Ok(request) => {
-                            if let Err(error) = self
+                            if !runtime_handle.claim_request(&request) {
+                                continue;
+                            }
+                            runtime.requires_action.store(true, Ordering::Release);
+                            let _ = send_update(
+                                &connection,
+                                &session_id,
+                                SessionUpdate::StateUpdate(StateUpdate::RequiresAction(
+                                    RequiresActionStateUpdate::new(),
+                                )),
+                            );
+                            let result = self
                                 .answer_dsh_v2_request(
                                     &runtime_handle,
                                     &connection,
                                     &capabilities,
+                                    &cancellation,
                                     request,
                                 )
-                                .await
-                            {
+                                .await;
+                            runtime.requires_action.store(false, Ordering::Release);
+                            let _ = send_update(
+                                &connection,
+                                &session_id,
+                                SessionUpdate::StateUpdate(StateUpdate::Running(
+                                    RunningStateUpdate::new(),
+                                )),
+                            );
+                            if let Err(error) = result {
                                 tracing::warn!(?error, "failed to answer a DSH request");
                             }
                         }
@@ -1843,6 +1959,15 @@ impl V2Harness {
                 }
             }
         }
+        {
+            // Every steering message was handed to DSH while this turn ran,
+            // so it now belongs to the transcript rather than the queue.
+            let mut state = runtime.state.lock().await;
+            if !state.record.pending_steering.is_empty() {
+                state.record.flush_pending_steering();
+                state.record.touch();
+            }
+        }
         let _ = self.base.store.save(&runtime).await;
         if let Some(error) = failure {
             stop_reason =
@@ -1887,6 +2012,7 @@ impl V2Harness {
         dsh: &crate::dsh::DshRuntime,
         connection: &V2ConnectionTo<Client>,
         capabilities: &v2::ClientCapabilities,
+        cancellation: &CancellationToken,
         request: Value,
     ) -> Result<(), Error> {
         let id = request.get("id").cloned().unwrap_or(Value::Null);
@@ -1920,7 +2046,10 @@ impl V2Harness {
                     &session_id,
                     tool_call,
                     tool_name,
-                    &CancellationToken::new(),
+                    cancellation,
+                    // DSH approvals are one-shot: the runtime protocol has no
+                    // persistent grant, so offering "always" would lie.
+                    false,
                 )
                 .await;
                 let outcome = match decision {
@@ -1980,7 +2109,26 @@ impl V2Harness {
                         )),
                         message,
                     );
-                    let response = connection.send_request(request).block_task().await?;
+                    let response = tokio::select! {
+                        _ = cancellation.cancelled() => {
+                            return dsh.respond(id, json!({"cancelled": true})).await;
+                        }
+                        response = connection.send_request(request).block_task() => response,
+                    };
+                    let response = match response {
+                        Ok(response) => response,
+                        Err(_) if cancellation.is_cancelled() => {
+                            return dsh.respond(id, json!({"cancelled": true})).await;
+                        }
+                        Err(error) => {
+                            return dsh
+                                .respond_error(
+                                    id,
+                                    format!("the ACP elicitation request failed: {error:?}"),
+                                )
+                                .await;
+                        }
+                    };
                     match response.action {
                         v2::ElicitationAction::Accept(action) => {
                             let text = action
@@ -2811,6 +2959,7 @@ impl V2Harness {
                 update,
                 crate::tools::session_approval_label(&call.function.name),
                 cancellation,
+                true,
             )
             .await;
             runtime
@@ -3402,24 +3551,25 @@ async fn request_permission(
     tool_call: ToolCallUpdate,
     session_approval_label: &str,
     cancellation: &CancellationToken,
+    allow_always: bool,
 ) -> PermissionDecision {
-    let options = vec![
-        PermissionOption::new(
-            v2::PermissionOptionId::new("allow_once"),
-            "Allow once",
-            PermissionOptionKind::AllowOnce,
-        ),
-        PermissionOption::new(
+    let mut options = vec![PermissionOption::new(
+        v2::PermissionOptionId::new("allow_once"),
+        "Allow once",
+        PermissionOptionKind::AllowOnce,
+    )];
+    if allow_always {
+        options.push(PermissionOption::new(
             v2::PermissionOptionId::new("allow_always"),
             session_approval_label,
             PermissionOptionKind::AllowAlways,
-        ),
-        PermissionOption::new(
-            v2::PermissionOptionId::new("reject"),
-            "Deny",
-            PermissionOptionKind::RejectOnce,
-        ),
-    ];
+        ));
+    }
+    options.push(PermissionOption::new(
+        v2::PermissionOptionId::new("reject"),
+        "Deny",
+        PermissionOptionKind::RejectOnce,
+    ));
     let request = RequestPermissionRequest::new(session_id.clone(), "Run sensitive tool", options)
         .subject(Some(v2::RequestPermissionSubject::from(tool_call)));
     let response = tokio::select! {
@@ -3509,7 +3659,7 @@ async fn apply_v2_dsh_notification(
             let data = event.get("data").cloned().unwrap_or(Value::Null);
             {
                 let mut state = runtime.state.lock().await;
-                state.record.dsh_events.push(event.clone());
+                state.record.push_dsh_event(event.clone());
                 match event_type {
                     "assistant/message" => {
                         let blocks = data

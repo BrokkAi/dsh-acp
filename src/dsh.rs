@@ -2,7 +2,7 @@
 //! runtime plugin.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -15,7 +15,7 @@ use std::{
 use agent_client_protocol::{Error, ErrorCode};
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter},
     process::{Child, ChildStdin, Command},
     sync::{Mutex, OnceCell, broadcast, oneshot},
 };
@@ -36,6 +36,10 @@ pub struct RuntimeConfig {
     pub base_url: Option<String>,
     pub data_dir: PathBuf,
     pub request_timeout: Duration,
+    /// Remove DSH's web tools from the pinned profile.
+    pub disable_web: bool,
+    /// Extra system instructions appended to the deployment persona.
+    pub system_prompt: Option<String>,
 }
 
 impl RuntimeConfig {
@@ -84,6 +88,8 @@ struct RuntimeInner {
     child: Mutex<Child>,
     next_id: AtomicU64,
     request_timeout: StdMutex<Duration>,
+    /// Reverse requests some turn has already taken responsibility for.
+    claimed_requests: StdMutex<HashSet<u64>>,
 }
 
 /// One pinned DSH process and its private JSON-RPC transport.
@@ -151,7 +157,11 @@ impl Drop for DshRuntimeProvider {
 impl DshRuntime {
     pub async fn start(config: RuntimeConfig) -> Result<Self, Error> {
         config.validate()?;
-        let patch = install_runtime_assets(&config.data_dir)?;
+        let patch = install_runtime_assets(
+            &config.data_dir,
+            config.disable_web,
+            config.system_prompt.as_deref(),
+        )?;
         let mut command = Command::new(&config.command);
         command
             .args(&config.prefix_args)
@@ -207,6 +217,7 @@ impl DshRuntime {
                 child: Mutex::new(child),
                 next_id: AtomicU64::new(1),
                 request_timeout: StdMutex::new(config.request_timeout),
+                claimed_requests: StdMutex::new(HashSet::new()),
             }),
         };
         tokio::spawn(read_stdout(Arc::clone(&runtime.inner), stdout));
@@ -301,6 +312,27 @@ impl DshRuntime {
         self.inner.requests.subscribe()
     }
 
+    /// Whether this turn should answer a reverse request. The request
+    /// broadcast reaches every active turn; the first turn to claim an id
+    /// answers it, so two concurrent sessions cannot answer one child request
+    /// twice. Requests without a numeric id are left to the caller.
+    pub fn claim_request(&self, request: &Value) -> bool {
+        let Some(id) = request.get("id").and_then(Value::as_u64) else {
+            return true;
+        };
+        let mut claimed = self
+            .inner
+            .claimed_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // DSH request ids only grow, so dropping old entries cannot admit a
+        // duplicate for a request that is still outstanding.
+        if claimed.len() > 4096 {
+            claimed.clear();
+        }
+        claimed.insert(id)
+    }
+
     pub async fn respond(&self, id: Value, result: Value) -> Result<(), Error> {
         let frame = json!({"jsonrpc": "2.0", "id": id, "result": result});
         self.write_frame(frame).await
@@ -363,31 +395,113 @@ fn infer_runtime_modules(config: &RuntimeConfig) -> Option<PathBuf> {
     None
 }
 
-fn install_runtime_assets(data_dir: &Path) -> Result<PathBuf, Error> {
-    let directory = data_dir.join("dsh-runtime");
+fn install_runtime_assets(
+    data_dir: &Path,
+    disable_web: bool,
+    system_prompt: Option<&str>,
+) -> Result<PathBuf, Error> {
+    // The default data directory is relative, and a relative `file://` URL is
+    // not a valid module URL (Node reads its first component as a host name).
+    // Resolve the directory and build a real file URL, which also escapes
+    // spaces, quotes, and non-ASCII characters in the path.
+    let directory =
+        std::path::absolute(data_dir.join("dsh-runtime")).map_err(Error::into_internal_error)?;
     std::fs::create_dir_all(&directory).map_err(Error::into_internal_error)?;
     let plugin = directory.join("index.mjs");
     std::fs::write(&plugin, PLUGIN_SOURCE).map_err(Error::into_internal_error)?;
     let patch = directory.join("profile.patch.yml");
-    let plugin_url = format!("file://{}", plugin.display());
-    std::fs::write(
-        &patch,
-        format!(
-            "- id: sdk-jsonrpc-server\n  disabled: true\n\n- insert:\n    - id: dsh-acp-runtime\n      name: '{plugin_url}'\n"
-        ),
-    )
-    .map_err(Error::into_internal_error)?;
+    let plugin_url = reqwest::Url::from_file_path(&plugin).map_err(|()| {
+        Error::internal_error().data(format!(
+            "cannot make a file URL for the runtime plugin at {}",
+            plugin.display()
+        ))
+    })?;
+    // The URL is a YAML single-quoted scalar: a quote is written twice.
+    let plugin_url = plugin_url.as_str().replace('\'', "''");
+    let mut contents = format!(
+        "- id: sdk-jsonrpc-server\n  disabled: true\n\n- insert:\n    - id: dsh-acp-runtime\n      name: '{plugin_url}'\n"
+    );
+    if disable_web {
+        // The base profile mounts web_search and web_fetch. Disabling the
+        // row here is the only switch the pinned runtime exposes.
+        contents.push_str("\n- id: tool-web\n  disabled: true\n");
+    }
+    if let Some(text) = system_prompt.filter(|text| !text.trim().is_empty()) {
+        // The pinned runtime builds its own system prompt, so launch-time
+        // instructions are appended to its persona suffix. YAML forbids an
+        // unindented literal block, so every line is indented.
+        contents.push_str("\n- id: system-prompt\n  config:\n    personaSuffix: |-\n");
+        for line in text.lines() {
+            contents.push_str("      ");
+            contents.push_str(line);
+            contents.push('\n');
+        }
+    }
+    std::fs::write(&patch, contents).map_err(Error::into_internal_error)?;
     Ok(patch)
 }
 
-async fn read_stdout(inner: Arc<RuntimeInner>, stdout: tokio::process::ChildStdout) {
-    let mut lines = BufReader::new(stdout).lines();
+/// One line larger than this cannot be a runtime frame this server needs;
+/// reading it unbounded would let a buggy or hostile child exhaust memory.
+const DSH_MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+enum BoundedLine {
+    Line(Vec<u8>),
+    Eof,
+    TooLarge,
+}
+
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    limit: usize,
+) -> std::io::Result<BoundedLine> {
+    let mut line = Vec::with_capacity(limit.min(64 * 1024));
     loop {
-        let Ok(Some(line)) = lines.next_line().await else {
-            break;
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(if line.is_empty() {
+                BoundedLine::Eof
+            } else {
+                BoundedLine::Line(line)
+            });
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let take = newline.map_or(available.len(), |position| position + 1);
+        if line.len().saturating_add(take) > limit {
+            reader.consume(take);
+            return Ok(BoundedLine::TooLarge);
+        }
+        line.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if newline.is_some() {
+            return Ok(BoundedLine::Line(line));
+        }
+    }
+}
+
+async fn read_stdout(inner: Arc<RuntimeInner>, stdout: tokio::process::ChildStdout) {
+    let mut lines = BufReader::new(stdout);
+    loop {
+        let line = match read_bounded_line(&mut lines, DSH_MAX_LINE_BYTES).await {
+            Ok(BoundedLine::Line(line)) => line,
+            Ok(BoundedLine::Eof) => break,
+            Ok(BoundedLine::TooLarge) => {
+                tracing::error!(
+                    limit = DSH_MAX_LINE_BYTES,
+                    "DSH runtime emitted an oversized protocol line"
+                );
+                break;
+            }
+            Err(error) => {
+                tracing::warn!(?error, "failed to read DSH runtime output");
+                break;
+            }
         };
-        let Ok(message) = serde_json::from_str::<Value>(&line) else {
-            tracing::warn!(line, "ignored non-JSON DSH runtime output");
+        let Ok(message) = serde_json::from_slice::<Value>(&line) else {
+            tracing::warn!(
+                line = String::from_utf8_lossy(&line).trim_end(),
+                "ignored non-JSON DSH runtime output"
+            );
             continue;
         };
         let response_id = message.get("id").and_then(Value::as_u64);
@@ -435,9 +549,23 @@ async fn read_stdout(inner: Arc<RuntimeInner>, stdout: tokio::process::ChildStdo
 }
 
 async fn read_stderr(stderr: tokio::process::ChildStderr) {
-    let mut lines = BufReader::new(stderr).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        tracing::info!(target: "dsh_runtime", "{line}");
+    let mut lines = BufReader::new(stderr);
+    loop {
+        match read_bounded_line(&mut lines, DSH_MAX_LINE_BYTES).await {
+            Ok(BoundedLine::Line(line)) => {
+                tracing::info!(
+                    target: "dsh_runtime",
+                    "{}",
+                    String::from_utf8_lossy(&line).trim_end()
+                );
+            }
+            Ok(BoundedLine::Eof) => break,
+            Ok(BoundedLine::TooLarge) => tracing::warn!(
+                limit = DSH_MAX_LINE_BYTES,
+                "dropped an oversized DSH stderr line"
+            ),
+            Err(_) => break,
+        }
     }
 }
 
@@ -448,11 +576,69 @@ mod tests {
     #[test]
     fn generated_patch_replaces_only_the_sdk_protocol_entry() {
         let temp = tempfile::tempdir().unwrap();
-        let patch = install_runtime_assets(temp.path()).unwrap();
+        let data_dir = temp.path().join("it's a data dir");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let patch = install_runtime_assets(&data_dir, false, None).unwrap();
         let text = std::fs::read_to_string(patch).unwrap();
         assert!(text.contains("- id: sdk-jsonrpc-server\n  disabled: true"));
         assert!(text.contains("- id: dsh-acp-runtime"));
-        assert!(text.contains("file://"));
+        // An absolute, properly escaped file URL, not `file://relative/path`.
+        assert!(text.contains("name: 'file:///"), "{text}");
+        assert!(text.contains("/dsh-runtime/index.mjs'"), "{text}");
+        // A single quote in the path is doubled inside the YAML scalar.
+        assert_eq!(text.matches('\'').count(), 4, "{text}");
+    }
+
+    #[test]
+    fn a_launch_system_prompt_is_forwarded_to_the_runtime_persona() {
+        let temp = tempfile::tempdir().unwrap();
+        let patch =
+            install_runtime_assets(temp.path(), false, Some("first line\nsecond line")).unwrap();
+        let text = std::fs::read_to_string(patch).unwrap();
+        assert!(text.contains("- id: system-prompt"), "{text}");
+        assert!(
+            text.contains("    personaSuffix: |-\n      first line\n      second line\n"),
+            "{text}"
+        );
+
+        let patch = install_runtime_assets(temp.path(), false, Some("   ")).unwrap();
+        let text = std::fs::read_to_string(patch).unwrap();
+        assert!(!text.contains("personaSuffix"), "{text}");
+    }
+
+    #[test]
+    fn disabling_web_removes_the_runtime_tool_row() {
+        let temp = tempfile::tempdir().unwrap();
+        let patch = install_runtime_assets(temp.path(), true, None).unwrap();
+        let text = std::fs::read_to_string(patch).unwrap();
+        assert!(
+            text.contains("\n- id: tool-web\n  disabled: true\n"),
+            "{text}"
+        );
+
+        let patch = install_runtime_assets(temp.path(), false, None).unwrap();
+        let text = std::fs::read_to_string(patch).unwrap();
+        assert!(!text.contains("tool-web"), "{text}");
+    }
+
+    #[test]
+    fn a_relative_data_directory_still_builds_an_absolute_plugin_url() {
+        let relative = PathBuf::from("target").join(format!(
+            "dsh-acp-relative-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let patch = install_runtime_assets(&relative, false, None).unwrap();
+        let text = std::fs::read_to_string(&patch).unwrap();
+        let url = text
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("name: '"))
+            .and_then(|value| value.strip_suffix('\''))
+            .expect("the patch names the plugin");
+        assert!(url.starts_with("file:///"), "{url}");
+        assert!(url.ends_with("/index.mjs"), "{url}");
+        let parsed = reqwest::Url::parse(url).unwrap();
+        assert!(parsed.to_file_path().is_ok(), "{url}");
+        let _ = std::fs::remove_dir_all(&relative);
     }
 
     #[test]
@@ -480,6 +666,8 @@ mod tests {
             base_url: None,
             data_dir: temp.path().join("data"),
             request_timeout: Duration::from_secs(1),
+            disable_web: false,
+            system_prompt: None,
         };
         let modules = std::fs::canonicalize(temp.path().join("node_modules")).unwrap();
         assert_eq!(infer_runtime_modules(&config), Some(modules));
@@ -520,9 +708,26 @@ readline.createInterface({ input: process.stdin }).on('close', () => process.exi
             base_url: None,
             data_dir: directory.join("data"),
             request_timeout: Duration::from_secs(60),
+            disable_web: false,
+            system_prompt: None,
         })
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn reverse_requests_are_claimed_by_one_turn_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = start_fake_runtime(temp.path()).await;
+        let request =
+            json!({"jsonrpc": "2.0", "id": 7, "method": "approval/request", "params": {}});
+        assert!(runtime.claim_request(&request));
+        assert!(!runtime.claim_request(&request), "one turn must answer it");
+        // A message without an id has no response to race over.
+        let notification = json!({"jsonrpc": "2.0", "method": "note", "params": {}});
+        assert!(runtime.claim_request(&notification));
+        assert!(runtime.claim_request(&notification));
+        runtime.close().await;
     }
 
     #[tokio::test]

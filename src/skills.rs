@@ -28,6 +28,9 @@ const SKILLS_DIR: &str = ".agents/skills";
 const SKILL_FILE: &str = "SKILL.md";
 /// The most skills advertised for a session.
 const MAX_SKILLS: usize = 64;
+/// The most directories inspected in one root, so a workspace full of
+/// unusable skills cannot make discovery read unbounded data.
+const MAX_SKILL_CANDIDATES: usize = 512;
 /// The longest skill name, as in the Agent Skills format.
 const MAX_NAME_CHARS: usize = 64;
 /// The longest description, as in the Agent Skills format. A longer one is
@@ -105,7 +108,7 @@ impl SkillRoots {
                 .filter(|directory| !directory.starts_with('.'))
                 .collect::<Vec<_>>();
             directories.sort();
-            for directory in directories {
+            for directory in directories.into_iter().take(MAX_SKILL_CANDIDATES) {
                 if skills.len() == MAX_SKILLS {
                     return skills;
                 }

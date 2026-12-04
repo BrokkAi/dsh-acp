@@ -1101,22 +1101,55 @@ struct HttpTransport {
     next_id: u64,
 }
 
+/// Parse an MCP Streamable HTTP URL under the transport policy: HTTP(S) only,
+/// no embedded credentials, and plaintext HTTP only on loopback unless the
+/// operator opted in. The DSH runtime performs the live requests; this check
+/// runs before a declaration is forwarded to it.
+pub fn validate_http_mcp_url(url: &str, allow_insecure_http: bool) -> Result<reqwest::Url, Error> {
+    let url = reqwest::Url::parse(url)
+        .map_err(|error| Error::invalid_params().data(error.to_string()))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(Error::invalid_params().data("MCP URL must use http or https"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(Error::invalid_params()
+            .data("MCP URL must not contain credentials; configure authentication headers"));
+    }
+    if url.scheme() == "http" && !is_loopback_url(&url) && !allow_insecure_http {
+        return Err(Error::invalid_params().data(
+            "plaintext HTTP MCP URLs are only allowed on loopback; use HTTPS or set DSH_ACP_ALLOW_INSECURE_MCP_HTTP=1",
+        ));
+    }
+    Ok(url)
+}
+
+/// Validate client MCP declarations before the live DSH path sees them. The
+/// runtime's MCP client accepts stdio and Streamable HTTP only, and this keeps
+/// the plaintext and credential policy in force for the live path too.
+pub fn validate_servers(servers: &[McpServer], allow_insecure_http: bool) -> Result<(), Error> {
+    for server in servers {
+        match server {
+            McpServer::Http(config) => {
+                validate_http_mcp_url(&config.url, allow_insecure_http)?;
+            }
+            McpServer::Sse(_) => {
+                return Err(Error::invalid_params().data(
+                    "the pinned DSH runtime does not support the SSE MCP transport; use a Streamable HTTP URL",
+                ));
+            }
+            McpServer::Acp(_) => {
+                return Err(Error::invalid_params()
+                    .data("MCP-over-ACP is not supported by the pinned DSH runtime"));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 impl HttpTransport {
     fn new(url: &str, headers: &[HttpHeader], allow_insecure_http: bool) -> Result<Self, Error> {
-        let url = reqwest::Url::parse(url)
-            .map_err(|error| Error::invalid_params().data(error.to_string()))?;
-        if !matches!(url.scheme(), "http" | "https") {
-            return Err(Error::invalid_params().data("MCP URL must use http or https"));
-        }
-        if !url.username().is_empty() || url.password().is_some() {
-            return Err(Error::invalid_params()
-                .data("MCP URL must not contain credentials; configure authentication headers"));
-        }
-        if url.scheme() == "http" && !is_loopback_url(&url) && !allow_insecure_http {
-            return Err(Error::invalid_params().data(
-                "plaintext HTTP MCP URLs are only allowed on loopback; use HTTPS or set DSH_ACP_ALLOW_INSECURE_MCP_HTTP=1",
-            ));
-        }
+        let url = validate_http_mcp_url(url, allow_insecure_http)?;
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(180))
             .redirect(reqwest::redirect::Policy::none())
@@ -1486,6 +1519,34 @@ mod tests {
         assert!(
             HttpTransport::new("https://user:secret@mcp.example.test/rpc", &[], false).is_err()
         );
+    }
+
+    #[test]
+    fn live_mcp_declarations_keep_the_transport_policy() {
+        use agent_client_protocol::v1::schema as v1;
+
+        let remote = McpServer::Http(v1::McpServerHttp::new(
+            "remote",
+            "http://mcp.example.test/rpc",
+        ));
+        assert!(validate_servers(std::slice::from_ref(&remote), false).is_err());
+        assert!(validate_servers(std::slice::from_ref(&remote), true).is_ok());
+        let local = McpServer::Http(v1::McpServerHttp::new("local", "http://127.0.0.1:9000"));
+        assert!(validate_servers(std::slice::from_ref(&local), false).is_ok());
+        let credentials = McpServer::Http(v1::McpServerHttp::new(
+            "creds",
+            "https://user:secret@mcp.example.test/rpc",
+        ));
+        assert!(validate_servers(std::slice::from_ref(&credentials), false).is_err());
+
+        for unsupported in [
+            McpServer::Sse(v1::McpServerSse::new("sse", "https://mcp.example.test/sse")),
+            McpServer::Acp(v1::McpServerAcp::new("acp", "tools:1")),
+        ] {
+            assert!(validate_servers(std::slice::from_ref(&unsupported), true).is_err());
+        }
+        let stdio = McpServer::Stdio(v1::McpServerStdio::new("stdio", "server"));
+        assert!(validate_servers(std::slice::from_ref(&stdio), false).is_ok());
     }
 
     #[tokio::test]

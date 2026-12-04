@@ -549,6 +549,9 @@ fn backoff(attempt: u32) -> std::time::Duration {
 /// ("error sending request for url (...)" without "Connection refused"), and
 /// the setting to check when the endpoint could not be reached.
 fn http_error(error: reqwest::Error) -> Error {
+    // A base URL can carry user info or a query credential, and this detail
+    // reaches the client and the logs, so never include it.
+    let error = error.without_url();
     let mut message = error.to_string();
     let mut source = std::error::Error::source(&error);
     while let Some(cause) = source {
@@ -854,6 +857,16 @@ mod tests {
             failure.error
         );
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn provider_errors_do_not_echo_a_credentialed_url() {
+        // Nothing listens on the discard port, so the connection is refused.
+        let error = reqwest::get("http://user:secret@127.0.0.1:9/anthropic?token=secret")
+            .await
+            .unwrap_err();
+        let reason = crate::tools::error_reason(&http_error(error));
+        assert!(!reason.contains("secret"), "{reason}");
     }
 
     #[test]
