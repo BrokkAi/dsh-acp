@@ -389,6 +389,11 @@ pub struct ClientSystemPrompt {
     pub text: String,
 }
 
+/// The most exact DSH events one record keeps. The projection is diagnostic
+/// and currently write-only; an unbounded tail would grow every session file
+/// and every snapshot clone for the life of the session.
+pub const MAX_DSH_EVENTS: usize = 4096;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRecord {
     pub id: String,
@@ -501,6 +506,16 @@ impl SessionRecord {
 
     pub fn touch(&mut self) {
         self.updated_at = chrono::Utc::now();
+    }
+
+    /// Keep the newest [`MAX_DSH_EVENTS`] exact events, dropping the oldest
+    /// half in one pass when the record is full.
+    pub fn push_dsh_event(&mut self, event: serde_json::Value) {
+        if self.dsh_events.len() >= MAX_DSH_EVENTS {
+            let excess = self.dsh_events.len() - MAX_DSH_EVENTS / 2;
+            self.dsh_events.drain(..excess);
+        }
+        self.dsh_events.push(event);
     }
 
     /// Record a failed result for each tool call of the last assistant message

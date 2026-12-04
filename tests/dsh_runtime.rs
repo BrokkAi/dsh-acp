@@ -24,6 +24,8 @@ async fn opens_lists_and_closes_a_real_dsh_session() {
         base_url: None,
         data_dir: data.path().to_path_buf(),
         request_timeout: Duration::from_secs(60),
+        disable_web: false,
+        system_prompt: Some("Use short answers.\nPrefer plain text.".to_string()),
     })
     .await
     .unwrap();

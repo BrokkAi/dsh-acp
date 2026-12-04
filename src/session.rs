@@ -57,7 +57,12 @@ struct UrlElicitation {
 
 impl SessionStore {
     pub async fn open(config: &Config) -> Result<Self, Error> {
-        let directory = config.sessions_dir();
+        // The documented default data directory is relative (`.dsh-acp`), but
+        // the instruction roots opened for AGENTS.md and the runtime patch
+        // need absolute paths. Resolve against the process cwd once, so every
+        // later use, including a cwd change, keeps the same directory.
+        let data_dir = std::path::absolute(&config.data_dir).map_err(Error::into_internal_error)?;
+        let directory = data_dir.join("sessions");
         tokio::fs::create_dir_all(&directory)
             .await
             .map_err(Error::into_internal_error)?;
@@ -70,7 +75,7 @@ impl SessionStore {
         }
         Ok(Self {
             directory,
-            data_dir: config.data_dir.clone(),
+            data_dir,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             deleted: Arc::new(Mutex::new(std::collections::HashSet::new())),
             url_elicitations: Arc::new(Mutex::new(HashMap::new())),

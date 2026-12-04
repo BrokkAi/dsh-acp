@@ -842,15 +842,9 @@ impl Harness {
             );
         }
         let before = self.auth_status().await;
-        if let Err(error) = self
-            .dsh
-            .get()
-            .await?
-            .request("dsh/provider/disable", json!({}))
-            .await
-        {
-            return responder.respond_with_error(error);
-        }
+        // The runtime child keeps its launch credential: removing it there
+        // would make a later `authenticate` unable to restore it, and every
+        // prompt path checks this connection's flag before opening a turn.
         self.provider.write().await.enabled = false;
         responder.respond(DisableProviderResponse::new())?;
         self.announce_auth_status(&before, &connection).await
@@ -1641,6 +1635,7 @@ impl Harness {
         let config_id = request.config_id.to_string();
         let value = request.value;
         let mut state = runtime.state.lock().await;
+        let mode_before = state.record.config.mode.clone();
         let apply = apply_config_value(&mut state.record, &config_id, &value, &self.config.models);
         if let Err(error) = apply {
             return responder.respond_with_error(error);
@@ -1663,6 +1658,22 @@ impl Harness {
                 }),
             )
             .await
+        {
+            return responder.respond_with_error(error);
+        }
+        if record.config.mode != mode_before
+            && let Err(error) = self
+                .dsh
+                .get()
+                .await?
+                .request(
+                    "dsh/session/set_mode",
+                    json!({
+                        "sessionId": request.session_id.to_string(),
+                        "modeId": record.config.mode,
+                    }),
+                )
+                .await
         {
             return responder.respond_with_error(error);
         }
@@ -1843,6 +1854,9 @@ impl Harness {
             let cancellation = CancellationToken::new();
             {
                 let mut state = runtime.state.lock().await;
+                // Claim the turn under the same lock that observed it idle, so
+                // a prompt racing this request cannot start a second turn.
+                state.active_prompt.store(true, Ordering::Release);
                 state.cancellation = cancellation.clone();
                 state.prompt_seq = state.prompt_seq.saturating_add(1);
             }
@@ -1882,6 +1896,9 @@ impl Harness {
             drop(turn);
             drop(lifecycle);
             if let Err(error) = spawn_result {
+                let state = runtime.state.lock().await;
+                state.active_prompt.store(false, Ordering::Release);
+                state.activity_notify.notify_waiters();
                 return responder.respond_with_error(error);
             }
             return responder.respond(json!({"outcome": "startedNewTurn"}));
@@ -1960,6 +1977,7 @@ impl Harness {
         servers: &[agent_client_protocol::v1::schema::McpServer],
         _acp: AcpConnection,
     ) -> Result<(), Error> {
+        crate::mcp::validate_servers(servers, self.config.allow_insecure_mcp_http)?;
         let record = runtime.snapshot().await;
         self.dsh
             .get()
@@ -2434,6 +2452,13 @@ impl Harness {
         // ACP v1 reports this turn's usage, while the record keeps the session
         // total that usage_update publishes.
         let initial_usage = record.usage.clone();
+        // Logging out disables the provider for this connection. The runtime
+        // child may still hold the launch credential, so a turn must not run.
+        if !self.provider.read().await.enabled {
+            return Err(Error::auth_required().data(
+                "the DeepSeek provider is disabled for this connection; authenticate first",
+            ));
+        }
         self.open_dsh_session(&record, false).await?;
         let dsh = self.dsh.get().await?;
         let mut events = dsh.subscribe();
@@ -2502,8 +2527,17 @@ impl Harness {
                 request = requests.recv() => {
                     match request {
                         Ok(request) => {
+                            if !dsh.claim_request(&request) {
+                                continue;
+                            }
                             if let Err(error) = self
-                                .handle_dsh_request(&dsh, &connection, &client_capabilities, request)
+                                .handle_dsh_request(
+                                    &dsh,
+                                    &connection,
+                                    &client_capabilities,
+                                    &cancellation,
+                                    request,
+                                )
                                 .await
                             {
                                 tracing::warn!(?error, "failed to answer a DSH client request");
@@ -2518,9 +2552,20 @@ impl Harness {
                     }
                 }
                 notification = events.recv() => {
-                    let notification = notification.map_err(|error| {
-                        Error::internal_error().data(format!("DSH runtime event stream failed: {error}"))
-                    })?;
+                    let notification = match notification {
+                        Ok(notification) => notification,
+                        // Dropping a burst of events loses projection detail,
+                        // but the DSH turn and its durable log still finish;
+                        // failing the turn here would leave the two diverged.
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(skipped, "lagged DSH session events");
+                            continue;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            return Err(Error::internal_error()
+                                .data("DSH runtime event stream closed"));
+                        }
+                    };
                     if let Some((reason, failure)) = apply_dsh_notification(
                         &connection,
                         &runtime,
@@ -2541,17 +2586,25 @@ impl Harness {
                             return Err(error);
                         }
                     }
-                    while let Ok(notification) = events.try_recv() {
-                        if let Some((reason, failure)) = apply_dsh_notification(
-                            &connection,
-                            &runtime,
-                            &session_id,
-                            &notification,
-                        ).await? {
-                            if let Some(reason) = reason {
-                                stop_reason = reason;
+                    loop {
+                        match events.try_recv() {
+                            Ok(notification) => {
+                                if let Some((reason, failure)) = apply_dsh_notification(
+                                    &connection,
+                                    &runtime,
+                                    &session_id,
+                                    &notification,
+                                ).await? {
+                                    if let Some(reason) = reason {
+                                        stop_reason = reason;
+                                    }
+                                    turn_failure = failure.or(turn_failure);
+                                }
                             }
-                            turn_failure = failure.or(turn_failure);
+                            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(skipped)) => {
+                                tracing::warn!(skipped, "lagged DSH session events while draining");
+                            }
+                            Err(_) => break,
                         }
                     }
                     break;
@@ -2573,6 +2626,7 @@ impl Harness {
         dsh: &crate::dsh::DshRuntime,
         connection: &ConnectionTo<Client>,
         capabilities: &ClientCapabilities,
+        cancellation: &CancellationToken,
         request: Value,
     ) -> Result<(), Error> {
         let id = request.get("id").cloned().unwrap_or(Value::Null);
@@ -2619,7 +2673,26 @@ impl Harness {
                         ),
                     ],
                 );
-                let response = connection.send_request(permission).block_task().await?;
+                let response = tokio::select! {
+                    _ = cancellation.cancelled() => {
+                        return dsh.respond(id, json!({"outcome": "cancelled"})).await;
+                    }
+                    response = connection.send_request(permission).block_task() => response,
+                };
+                let response = match response {
+                    Ok(response) => response,
+                    Err(_) if cancellation.is_cancelled() => {
+                        return dsh.respond(id, json!({"outcome": "cancelled"})).await;
+                    }
+                    Err(error) => {
+                        return dsh
+                            .respond_error(
+                                id,
+                                format!("the ACP permission request failed: {error:?}"),
+                            )
+                            .await;
+                    }
+                };
                 let outcome = match response.outcome {
                     RequestPermissionOutcome::Selected(selected)
                         if selected.option_id.to_string() == "allow-once" =>
@@ -2676,7 +2749,26 @@ impl Harness {
                         ElicitationMode::Form(ElicitationFormMode::new(scope, schema)),
                         message,
                     );
-                    let response = connection.send_request(request).block_task().await?;
+                    let response = tokio::select! {
+                        _ = cancellation.cancelled() => {
+                            return dsh.respond(id, json!({"cancelled": true})).await;
+                        }
+                        response = connection.send_request(request).block_task() => response,
+                    };
+                    let response = match response {
+                        Ok(response) => response,
+                        Err(_) if cancellation.is_cancelled() => {
+                            return dsh.respond(id, json!({"cancelled": true})).await;
+                        }
+                        Err(error) => {
+                            return dsh
+                                .respond_error(
+                                    id,
+                                    format!("the ACP elicitation request failed: {error:?}"),
+                                )
+                                .await;
+                        }
+                    };
                     match response.action {
                         ElicitationAction::Accept(action) => {
                             let text = action
@@ -3553,7 +3645,7 @@ async fn apply_dsh_notification(
             let data = event.get("data").cloned().unwrap_or(Value::Null);
             {
                 let mut state = runtime.state.lock().await;
-                state.record.dsh_events.push(event.clone());
+                state.record.push_dsh_event(event.clone());
                 match event_type {
                     "assistant/message" => {
                         let blocks = data

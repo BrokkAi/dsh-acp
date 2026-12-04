@@ -193,6 +193,8 @@ impl Config {
             base_url: Some(self.base_url.clone()),
             data_dir: self.data_dir.clone(),
             request_timeout: self.http_timeout,
+            disable_web: self.disable_web,
+            system_prompt: self.configured_system_prompt().map(str::to_owned),
         }
     }
 }
