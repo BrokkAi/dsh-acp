@@ -6,6 +6,51 @@ All notable changes to `dsh-acp` are recorded here. The format follows
 
 ## Unreleased
 
+## 0.8.3 - 2026-12-04
+
+### Fixed
+
+- Session creation no longer fails with the documented default relative
+  `--data-dir` (`.dsh-acp`): the store resolves it to an absolute path before
+  opening instruction roots, and the generated runtime patch names the plugin
+  with an escaped absolute `file://` URL instead of an invalid relative one.
+- ACP v2 prompts and `_session/steering` messages sent while a turn is running
+  are now forwarded to the DSH agent inbox. They were previously stored in the
+  ACP projection and echoed to the client but never reached the model.
+- Cancelling or closing a session while a DSH approval or user-question request
+  is pending now answers the runtime with a cancelled outcome. The turn settles
+  and `session/close` completes instead of waiting forever.
+- Concurrent turns on one connection now claim each DSH reverse request once,
+  so the client no longer receives duplicate permission dialogs and both turns
+  no longer write a response for the same child request.
+- ACP v2 prompts now emit the `running` foreground state, approvals and
+  questions emit `requires_action`, and setup failures after opening a DSH
+  session close that session instead of leaking a live agent.
+- Disabling the provider or logging out now refuses prompts with
+  `auth_required`. The runtime child keeps its launch credential so a later
+  `authenticate` works, but turns can no longer run and bill while
+  `auth/status` reports the connection as logged out.
+- `--disable-web` now disables the pinned runtime's web tool row, and
+  `--system-prompt` is applied to its deployment persona.
+- MCP declarations on the live DSH path keep the plaintext-HTTP, credential
+  URL, and transport policy: remote `http://` servers are refused without
+  `--allow-insecure-mcp-http`, and SSE and MCP-over-ACP declarations fail with
+  a clear error instead of inside the runtime.
+- Provider connection failures no longer include a base URL that may carry
+  credentials in the error returned to the client.
+- A lagged DSH event stream no longer aborts a v1 turn; DSH stdout and stderr
+  lines are length-bounded; and the write-only `dsh_events` projection is
+  capped instead of growing without limit.
+- ACP v1 `session/set_config_option` mode changes are forwarded to DSH, and an
+  idle `_session/steering` request claims the turn before spawning it so a
+  racing prompt cannot start a second turn.
+
+### Changed
+
+- Documented that a client `systemPrompt` and the per-session network option
+  remain ACP projection state on the DSH execution path; the pinned runtime
+  owns the model-visible system prompt and web tools.
+
 ## 0.8.2 - 2026-11-27
 
 ### Fixed
