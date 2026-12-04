@@ -626,6 +626,198 @@ for await (const line of rl) {
     peer.shutdown().await;
 }
 
+// Hard-won: Series 56: completed DSH replies lacked the AIR final-answer phase.
+#[tokio::test]
+#[ignore = "requires the pinned official DeepSeek Harness runtime"]
+async fn final_answer_marker_follows_stream_and_never_marks_tool_commentary() {
+    for version in [1, 2] {
+        let mut tool = tool_write_response();
+        tool.insert(1, json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}));
+        tool.insert(2, json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"I will write it."}}));
+        tool.insert(3, json!({"type":"content_block_stop","index":1}));
+        let mut answer = text_response("finished ");
+        answer.insert(3, json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"now"}}));
+        let server = MessagesServer::scripted(vec![tool, answer], 2).await;
+        let home = TempDir::new().unwrap();
+        let data = TempDir::new().unwrap();
+        let workspace = TempDir::new().unwrap();
+        let mut peer = Peer::spawn(home.path(), data.path(), &server.base_url).await;
+        peer.initialize(version).await;
+        let session_id = peer.new_session(2, workspace.path()).await;
+        let result = peer.request(3, "session/prompt", json!({"sessionId":session_id,"prompt":[{"type":"text","text":"Write approved.txt"}]})).await;
+        if version == 2 {
+            assert_eq!(peer.wait_for_idle().await["stopReason"], "end_turn");
+        } else {
+            assert_eq!(result["stopReason"], "end_turn");
+        }
+        let chunks: Vec<_> = peer
+            .updates
+            .iter()
+            .filter(|u| u["sessionUpdate"] == "agent_message_chunk")
+            .collect();
+        let markers: Vec<_> = chunks
+            .iter()
+            .filter(|u| u["_meta"]["jetbrains"]["air"]["phase"] == "final_answer")
+            .collect();
+        assert_eq!(markers.len(), 1, "{chunks:?}");
+        let marker = markers[0];
+        assert_eq!(marker["content"]["text"], "");
+        let final_id = &marker["messageId"];
+        let answer: String = chunks
+            .iter()
+            .filter(|u| &u["messageId"] == final_id)
+            .filter_map(|u| u["content"]["text"].as_str())
+            .collect();
+        assert_eq!(answer, "finished now");
+        assert!(
+            chunks
+                .iter()
+                .any(|u| u["content"]["text"] == "I will write it." && u["messageId"] != *final_id)
+        );
+        assert_eq!(server.requests().await, 2);
+        peer.request(4, "session/close", json!({"sessionId":session_id}))
+            .await;
+        peer.shutdown().await;
+    }
+}
+
+// Hard-won: Series 56: tool commentary must not become the final answer.
+#[tokio::test]
+#[ignore = "requires the pinned official DeepSeek Harness runtime"]
+async fn empty_completion_after_tool_does_not_mark_commentary() {
+    for version in [1, 2] {
+        let mut tool = tool_write_response();
+        tool.insert(1, json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}));
+        tool.insert(2, json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Writing it."}}));
+        tool.insert(3, json!({"type":"content_block_stop","index":1}));
+        let server = MessagesServer::scripted(vec![tool, text_response("")], 2).await;
+        let home = TempDir::new().unwrap();
+        let data = TempDir::new().unwrap();
+        let workspace = TempDir::new().unwrap();
+        let mut peer = Peer::spawn(home.path(), data.path(), &server.base_url).await;
+        peer.initialize(version).await;
+        let session_id = peer.new_session(2, workspace.path()).await;
+        let result = peer.request(3, "session/prompt", json!({"sessionId":session_id,"prompt":[{"type":"text","text":"Write approved.txt"}]})).await;
+        if version == 2 {
+            assert_eq!(peer.wait_for_idle().await["stopReason"], "end_turn");
+        } else {
+            assert_eq!(result["stopReason"], "end_turn");
+        }
+        assert_eq!(peer.streamed_text(), "Writing it.");
+        assert!(
+            !peer
+                .updates
+                .iter()
+                .any(|u| u["_meta"]["jetbrains"]["air"]["phase"] == "final_answer"),
+            "{:?}",
+            peer.updates
+        );
+        assert_eq!(server.requests().await, 2);
+        peer.request(4, "session/close", json!({"sessionId":session_id}))
+            .await;
+        peer.shutdown().await;
+    }
+}
+
+// Hard-won: Series 56: pi-ai replies need the same final marker as native DSH.
+#[tokio::test]
+#[ignore = "requires the pinned official DeepSeek Harness runtime"]
+async fn openai_completions_provider_marks_final_after_tool() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for index in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _request = read_http_json(&mut socket).await;
+            let deltas = if index == 0 {
+                vec![
+                    json!({"role":"assistant","reasoning_content":"Think carefully."}),
+                    json!({"tool_calls":[{"index":0,"id":"call_123","type":"function","function":{"name":"read","arguments":""}}]}),
+                    json!({"tool_calls":[{"index":0,"function":{"arguments":"{\"file_path\":\"input.txt\"}"}}]}),
+                ]
+            } else {
+                vec![
+                    json!({"role":"assistant","content":"Mock "}),
+                    json!({"content":"answer."}),
+                ]
+            };
+            let mut body = String::new();
+            for delta in deltas {
+                let event = json!({"id":"chatcmpl-mock","object":"chat.completion.chunk","created":1,"model":"deepseek-v4-flash","choices":[{"index":0,"delta":delta,"finish_reason":null}]});
+                body.push_str(&format!("data: {event}\n\n"));
+            }
+            let finish = if index == 0 { "tool_calls" } else { "stop" };
+            let event = json!({"id":"chatcmpl-mock","object":"chat.completion.chunk","created":1,"model":"deepseek-v4-flash","choices":[{"index":0,"delta":{},"finish_reason":finish}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}});
+            body.push_str(&format!("data: {event}\n\ndata: [DONE]\n\n"));
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(body.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        }
+    });
+    let home = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let workspace = TempDir::new().unwrap();
+    std::fs::write(workspace.path().join("input.txt"), "fixture").unwrap();
+    let profile = home.path().join("profiles/sdk");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        profile.join("cordis.patch.yml"),
+        format!(
+            r#"- id: llm-deepseek
+  disabled: true
+- id: llm-pi-ai
+  config:
+    providers:
+      deepseek-official:
+        api: openai-completions
+        baseURL: http://{address}/v1
+        apiKeyEnv: DEEPSEEK_API_KEY
+        defaultContextWindow: 131072
+        defaultMaxTokens: 8192
+        models:
+          - id: deepseek-flash
+            reasoningEfforts:
+              high: high
+"#
+        ),
+    )
+    .unwrap();
+    let mut peer = Peer::spawn(home.path(), data.path(), "http://127.0.0.1:1").await;
+    peer.initialize(1).await;
+    let session_id = peer.new_session(2, workspace.path()).await;
+    let result = peer.request(3, "session/prompt", json!({"sessionId":session_id,"prompt":[{"type":"text","text":"Read input.txt and answer"}]})).await;
+    assert_eq!(result["stopReason"], "end_turn");
+    assert_eq!(peer.streamed_text(), "Mock answer.");
+    assert!(
+        peer.updates
+            .iter()
+            .any(|u| u["sessionUpdate"] == "agent_thought_chunk")
+    );
+    assert!(
+        peer.updates
+            .iter()
+            .any(|u| u["sessionUpdate"] == "tool_call")
+    );
+    let marker = peer
+        .updates
+        .iter()
+        .find(|u| u["_meta"]["jetbrains"]["air"]["phase"] == "final_answer")
+        .expect("final marker");
+    assert!(
+        peer.updates
+            .iter()
+            .any(|u| u["messageId"] == marker["messageId"] && u["content"]["text"] == "Mock ")
+    );
+    server.await.unwrap();
+    peer.request(4, "session/close", json!({"sessionId":session_id}))
+        .await;
+    peer.shutdown().await;
+}
+
 fn real_dsh_js() -> PathBuf {
     std::env::var_os("DSH_ACP_REAL_DSH_JS")
         .map(PathBuf::from)

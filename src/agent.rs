@@ -2512,6 +2512,7 @@ impl Harness {
         let mut stop_reason = StopReason::EndTurn;
         let mut turn_failure = None;
         let mut cancel_sent = false;
+        let mut final_reply = crate::final_reply::FinalReply::new();
 
         loop {
             tokio::select! {
@@ -2559,6 +2560,7 @@ impl Harness {
                         // failing the turn here would leave the two diverged.
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                             tracing::warn!(skipped, "lagged DSH session events");
+                            final_reply.lost_events();
                             continue;
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
@@ -2566,6 +2568,7 @@ impl Harness {
                                 .data("DSH runtime event stream closed"));
                         }
                     };
+                    final_reply.observe(&notification, &session_id.to_string());
                     if let Some((reason, failure)) = apply_dsh_notification(
                         &connection,
                         &runtime,
@@ -2589,6 +2592,7 @@ impl Harness {
                     loop {
                         match events.try_recv() {
                             Ok(notification) => {
+                                final_reply.observe(&notification, &session_id.to_string());
                                 if let Some((reason, failure)) = apply_dsh_notification(
                                     &connection,
                                     &runtime,
@@ -2603,6 +2607,7 @@ impl Harness {
                             }
                             Err(tokio::sync::broadcast::error::TryRecvError::Lagged(skipped)) => {
                                 tracing::warn!(skipped, "lagged DSH session events while draining");
+                                final_reply.lost_events();
                             }
                             Err(_) => break,
                         }
@@ -2615,6 +2620,17 @@ impl Harness {
         self.store.save(&runtime).await?;
         if let Some(error) = turn_failure {
             return Err(error);
+        }
+        if matches!(stop_reason, StopReason::EndTurn)
+            && let Some(id) = final_reply.message_id()
+        {
+            let chunk = ContentChunk::new(ContentBlock::Text(TextContent::new("")))
+                .message_id(id)
+                .meta(Some(crate::final_reply::final_meta()));
+            connection.send_notification(SessionNotification::new(
+                session_id.clone(),
+                agent_client_protocol::v1::schema::SessionUpdate::AgentMessageChunk(chunk),
+            ))?;
         }
         let final_usage = runtime.snapshot().await.usage;
         let turn_usage = final_usage.saturating_sub(&initial_usage);

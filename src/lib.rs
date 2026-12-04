@@ -3,6 +3,7 @@ pub mod auth_status;
 pub mod config;
 pub mod deepseek;
 pub mod dsh;
+mod final_reply;
 pub mod listen;
 pub mod mcp;
 pub mod model;
