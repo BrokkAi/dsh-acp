@@ -6,6 +6,13 @@ All notable changes to `dsh-acp` are recorded here. The format follows
 
 ## Unreleased
 
+## 0.8.4 - 2026-12-04
+
+### Fixed
+
+- Mark a completed nonempty final assistant reply with the AIR final-answer
+  phase, while keeping streamed tool commentary separate.
+
 ## 0.8.3 - 2026-12-04
 
 ### Fixed

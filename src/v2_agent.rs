@@ -1848,6 +1848,7 @@ impl V2Harness {
         let mut failure = None;
         let mut wait_finished = false;
         let mut cancel_sent = false;
+        let mut final_reply = crate::final_reply::FinalReply::new();
         while !wait_finished {
             tokio::select! {
                 biased;
@@ -1906,6 +1907,7 @@ impl V2Harness {
                 notification = events.recv() => {
                     match notification {
                         Ok(notification) => {
+                            final_reply.observe(&notification, &session_id.to_string());
                             match apply_v2_dsh_notification(
                                 &connection,
                                 &runtime,
@@ -1927,6 +1929,7 @@ impl V2Harness {
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                             tracing::warn!(skipped, "lagged DSH session events");
+                            final_reply.lost_events();
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                             failure = Some(Error::internal_error().data("DSH event stream closed"));
@@ -1943,17 +1946,24 @@ impl V2Harness {
                             failure = Some(error);
                         }
                     }
-                    while let Ok(notification) = events.try_recv() {
-                        if let Ok(Some((reason, error))) = apply_v2_dsh_notification(
-                            &connection,
-                            &runtime,
-                            &session_id,
-                            &notification,
-                        ).await {
-                            if let Some(reason) = reason {
-                                stop_reason = reason;
+                    loop {
+                        match events.try_recv() {
+                            Ok(notification) => {
+                                final_reply.observe(&notification, &session_id.to_string());
+                                match apply_v2_dsh_notification(&connection, &runtime, &session_id, &notification).await {
+                                    Ok(Some((reason, error))) => {
+                                        if let Some(reason) = reason { stop_reason = reason; }
+                                        failure = error.or(failure);
+                                    }
+                                    Ok(None) => {}
+                                    Err(error) => failure = Some(error),
+                                }
                             }
-                            failure = error.or(failure);
+                            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(skipped)) => {
+                                tracing::warn!(skipped, "lagged DSH session events while draining");
+                                final_reply.lost_events();
+                            }
+                            Err(_) => break,
                         }
                     }
                 }
@@ -1972,6 +1982,19 @@ impl V2Harness {
         if let Some(error) = failure {
             stop_reason =
                 StopReason::Error(v2::ErrorStopReason::new().error(Some(v2_error_from(error))));
+        }
+        if matches!(stop_reason, StopReason::EndTurn)
+            && let Some(id) = final_reply.message_id()
+        {
+            let chunk = ContentChunk::new(ContentBlock::Text(TextContent::new("")), id)
+                .meta(Some(crate::final_reply::final_meta()));
+            if let Err(error) = send_update(
+                &connection,
+                &session_id,
+                SessionUpdate::AgentMessageChunk(chunk),
+            ) {
+                tracing::warn!(?error, "failed to send final answer marker");
+            }
         }
         self.finish_dsh_v2(
             &runtime,

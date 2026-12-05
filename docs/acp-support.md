@@ -35,7 +35,10 @@ the pinned official DSH runtime.
 ## Updates
 
 - Assistant text and reasoning stream live from DSH's
-  `agent/assistant-stream`.
+  `agent/assistant-stream`. A successfully completed, nonempty final reply
+  ends with an empty text chunk on the same message ID carrying
+  `_meta.jetbrains.air.phase = "final_answer"`; tool commentary and
+  interrupted or empty completions receive no such marker.
 - Tool calls and results come from DSH session events.
 - Todo replacement events become ACP plans.
 - DSH title events become `session_info_update`.
