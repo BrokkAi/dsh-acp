@@ -629,7 +629,8 @@ for await (const line of rl) {
 // Hard-won: Series 56: completed DSH replies lacked the AIR final-answer phase.
 #[tokio::test]
 #[ignore = "requires the pinned official DeepSeek Harness runtime"]
-async fn final_answer_marker_follows_stream_and_never_marks_tool_commentary() {
+async fn final_answer_marker_follows_stream_and_never_marks_tool_commentary()
+-> Result<(), Box<dyn std::error::Error>> {
     for version in [1, 2] {
         let mut tool = tool_write_response();
         tool.insert(1, json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}));
@@ -638,9 +639,9 @@ async fn final_answer_marker_follows_stream_and_never_marks_tool_commentary() {
         let mut answer = text_response("finished ");
         answer.insert(3, json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"now"}}));
         let server = MessagesServer::scripted(vec![tool, answer], 2).await;
-        let home = TempDir::new().unwrap();
-        let data = TempDir::new().unwrap();
-        let workspace = TempDir::new().unwrap();
+        let home = TempDir::new()?;
+        let data = TempDir::new()?;
+        let workspace = TempDir::new()?;
         let mut peer = Peer::spawn(home.path(), data.path(), &server.base_url).await;
         peer.initialize(version).await;
         let session_id = peer.new_session(2, workspace.path()).await;
@@ -679,21 +680,23 @@ async fn final_answer_marker_follows_stream_and_never_marks_tool_commentary() {
             .await;
         peer.shutdown().await;
     }
+    Ok(())
 }
 
 // Hard-won: Series 56: tool commentary must not become the final answer.
 #[tokio::test]
 #[ignore = "requires the pinned official DeepSeek Harness runtime"]
-async fn empty_completion_after_tool_does_not_mark_commentary() {
+async fn empty_completion_after_tool_does_not_mark_commentary()
+-> Result<(), Box<dyn std::error::Error>> {
     for version in [1, 2] {
         let mut tool = tool_write_response();
         tool.insert(1, json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}));
         tool.insert(2, json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Writing it."}}));
         tool.insert(3, json!({"type":"content_block_stop","index":1}));
         let server = MessagesServer::scripted(vec![tool, text_response("")], 2).await;
-        let home = TempDir::new().unwrap();
-        let data = TempDir::new().unwrap();
-        let workspace = TempDir::new().unwrap();
+        let home = TempDir::new()?;
+        let data = TempDir::new()?;
+        let workspace = TempDir::new()?;
         let mut peer = Peer::spawn(home.path(), data.path(), &server.base_url).await;
         peer.initialize(version).await;
         let session_id = peer.new_session(2, workspace.path()).await;
@@ -717,17 +720,19 @@ async fn empty_completion_after_tool_does_not_mark_commentary() {
             .await;
         peer.shutdown().await;
     }
+    Ok(())
 }
 
 // Hard-won: Series 56: pi-ai replies need the same final marker as native DSH.
 #[tokio::test]
 #[ignore = "requires the pinned official DeepSeek Harness runtime"]
-async fn openai_completions_provider_marks_final_after_tool() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
+async fn openai_completions_provider_marks_final_after_tool()
+-> Result<(), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
     let server = tokio::spawn(async move {
         for index in 0..2 {
-            let (mut socket, _) = listener.accept().await.unwrap();
+            let (mut socket, _) = listener.accept().await?;
             let _request = read_http_json(&mut socket).await;
             let deltas = if index == 0 {
                 vec![
@@ -753,17 +758,18 @@ async fn openai_completions_provider_marks_final_after_tool() {
                 "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                 body.len()
             );
-            socket.write_all(head.as_bytes()).await.unwrap();
-            socket.write_all(body.as_bytes()).await.unwrap();
-            socket.shutdown().await.unwrap();
+            socket.write_all(head.as_bytes()).await?;
+            socket.write_all(body.as_bytes()).await?;
+            socket.shutdown().await?;
         }
+        Ok::<(), std::io::Error>(())
     });
-    let home = TempDir::new().unwrap();
-    let data = TempDir::new().unwrap();
-    let workspace = TempDir::new().unwrap();
-    std::fs::write(workspace.path().join("input.txt"), "fixture").unwrap();
+    let home = TempDir::new()?;
+    let data = TempDir::new()?;
+    let workspace = TempDir::new()?;
+    std::fs::write(workspace.path().join("input.txt"), "fixture")?;
     let profile = home.path().join("profiles/sdk");
-    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::create_dir_all(&profile)?;
     std::fs::write(
         profile.join("cordis.patch.yml"),
         format!(
@@ -784,8 +790,7 @@ async fn openai_completions_provider_marks_final_after_tool() {
               high: high
 "#
         ),
-    )
-    .unwrap();
+    )?;
     let mut peer = Peer::spawn(home.path(), data.path(), "http://127.0.0.1:1").await;
     peer.initialize(1).await;
     let session_id = peer.new_session(2, workspace.path()).await;
@@ -812,10 +817,11 @@ async fn openai_completions_provider_marks_final_after_tool() {
             .iter()
             .any(|u| u["messageId"] == marker["messageId"] && u["content"]["text"] == "Mock ")
     );
-    server.await.unwrap();
+    server.await??;
     peer.request(4, "session/close", json!({"sessionId":session_id}))
         .await;
     peer.shutdown().await;
+    Ok(())
 }
 
 fn real_dsh_js() -> PathBuf {
