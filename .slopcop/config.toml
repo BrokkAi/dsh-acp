@@ -1,0 +1,33 @@
+[check]
+# Out of the static check: only production code and its tests are checked.
+# A path here is ignored always, unless [review] non_code names it too.
+# Kept in the code scope on purpose: dsh-plugin/** (src/dsh.rs embeds
+# index.mjs and package.json with include_str!, and the product installs it),
+# npm/** (the published launcher, its test, and the package.json template
+# that src/dsh.rs embeds), scripts/** and .github/** (release and CI code).
+exclude = [
+  # Non-code review (also listed under [review] non_code below).
+  "docs/**",               # hand-written guides: architecture, ACP support, steering, npm publishing
+  "/README.md",            # project README; copied into release archives and the npm package as documentation, embedded by no code
+  "/CHANGELOG.md",         # release notes written by hand
+  "/CONTRIBUTING.md",      # contributor guide
+  "/RELEASING.md",         # release runbook, describes scripts/ and the release workflow
+  "/SECURITY.md",          # security policy
+  # Ignore always.
+  "legacy-tests/**",       # two retired test files (400 KB): outside Cargo's tests/ with no [[test]] target, so never built or run by cargo or CI
+  "/Cargo.lock",           # generated lockfile
+  "/LICENSE",              # legal text
+  "/CODE_OF_CONDUCT.md",   # community policy, does not describe the code
+  ".github/pull_request_template.md",  # pull request form, not code or documentation
+]
+
+[review]
+# Non-code review: the reviewers read these as documentation.
+non_code = [
+  "docs/**",
+  "/README.md",
+  "/CHANGELOG.md",
+  "/CONTRIBUTING.md",
+  "/RELEASING.md",
+  "/SECURITY.md",
+]
