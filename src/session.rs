@@ -617,6 +617,12 @@ pub struct SessionInstructions {
 }
 
 impl SessionInstructions {
+    /// The canonical additional directories a load or resume asked for, so
+    /// the caller can register them with DSH before installing them.
+    pub fn additional_directories(&self) -> &[PathBuf] {
+        &self.additional_directories
+    }
+
     /// Install the instructions without touching the conversation, which a
     /// v2 turn may still be extending.
     pub fn install(self, record: &mut SessionRecord) {

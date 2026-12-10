@@ -90,6 +90,26 @@ impl Peer {
         self.await_response(id).await
     }
 
+    async fn request_error(&mut self, id: u64, method: &str, params: Value) -> Value {
+        self.start_request(id, method, params).await;
+        timeout(TEST_TIMEOUT, async {
+            loop {
+                let message = self.next().await;
+                if message.get("method").is_some() {
+                    self.handle_server_message(message).await;
+                    continue;
+                }
+                if message.get("id") == Some(&json!(id)) {
+                    let error = message["error"].clone();
+                    assert!(!error.is_null(), "expected an ACP error: {message}");
+                    return error;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for ACP error")
+    }
+
     async fn start_request(&mut self, id: u64, method: &str, params: Value) {
         self.write(json!({
             "jsonrpc": "2.0",
@@ -322,6 +342,472 @@ async fn v1_permission_request_controls_a_real_dsh_write() {
     );
     assert_eq!(server.requests().await, 2);
     peer.request(4, "session/close", json!({"sessionId": session_id}))
+        .await;
+    peer.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned official DeepSeek Harness runtime"]
+async fn v1_initialize_advertises_additional_directories() {
+    let server = MessagesServer::text("unused", 1).await;
+    let home = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let mut peer = Peer::spawn(home.path(), data.path(), &server.base_url).await;
+    let result = peer
+        .request(
+            1,
+            "initialize",
+            json!({"protocolVersion": 1, "clientCapabilities": {}}),
+        )
+        .await;
+    assert!(
+        result["agentCapabilities"]["sessionCapabilities"]["additionalDirectories"].is_object(),
+        "v1 initialize must advertise additionalDirectories: {result}"
+    );
+    peer.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned official DeepSeek Harness runtime"]
+async fn v2_initialize_advertises_additional_directories() {
+    let server = MessagesServer::text("unused", 1).await;
+    let home = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let mut peer = Peer::spawn(home.path(), data.path(), &server.base_url).await;
+    let result = peer
+        .request(
+            1,
+            "initialize",
+            json!({
+                "protocolVersion": 2,
+                "info": {"name": "dsh-acp-test", "version": "1"},
+                "capabilities": {}
+            }),
+        )
+        .await;
+    assert!(
+        result["capabilities"]["session"]["additionalDirectories"].is_object(),
+        "v2 initialize must advertise additionalDirectories: {result}"
+    );
+    peer.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires the pinned official DeepSeek Harness runtime"]
+async fn v1_additional_directories_canonicalize_and_allow_file_and_bash_writes() {
+    let workspace = TempDir::new().unwrap();
+    let extra_real = extra_tempdir();
+    let link_parent = TempDir::new().unwrap();
+    let link = link_parent.path().join("extra-link");
+    std::os::unix::fs::symlink(extra_real.path(), &link).unwrap();
+    let canonical_extra = std::fs::canonicalize(extra_real.path()).unwrap();
+    let file_target = canonical_extra.join("via-file-tool.txt");
+    let bash_target = canonical_extra.join("via-bash.txt");
+    let server = MessagesServer::scripted(
+        vec![
+            write_tool_response(&file_target, "file tool", "toolu_file"),
+            text_response("file done"),
+            bash_tool_response(
+                &format!("printf 'bash tool' > {}", bash_target.display()),
+                "toolu_bash",
+            ),
+            text_response("bash done"),
+        ],
+        4,
+    )
+    .await;
+    let home = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let mut peer = Peer::spawn(home.path(), data.path(), &server.base_url).await;
+    peer.initialize(1).await;
+    let created = peer
+        .request(
+            2,
+            "session/new",
+            json!({
+                "cwd": workspace.path(),
+                "mcpServers": [],
+                "additionalDirectories": [link]
+            }),
+        )
+        .await;
+    let session_id = created["sessionId"].as_str().unwrap().to_string();
+    let listed = peer.request(3, "session/list", json!({})).await;
+    assert_eq!(
+        listed_directories(&listed, &session_id),
+        Some(vec![canonical_extra.to_string_lossy().into_owned()]),
+        "list must report the canonical extra root: {listed}"
+    );
+    let result = peer
+        .request(
+            4,
+            "session/prompt",
+            json!({"sessionId": session_id, "prompt": [{"type": "text", "text": "Write via file tool"}]}),
+        )
+        .await;
+    assert_eq!(result["stopReason"], "end_turn");
+    assert_eq!(std::fs::read_to_string(&file_target).unwrap(), "file tool");
+    let result = peer
+        .request(
+            5,
+            "session/prompt",
+            json!({"sessionId": session_id, "prompt": [{"type": "text", "text": "Write via bash"}]}),
+        )
+        .await;
+    assert_eq!(result["stopReason"], "end_turn");
+    assert_eq!(std::fs::read_to_string(&bash_target).unwrap(), "bash tool");
+    assert_eq!(server.requests().await, 4);
+    peer.request(6, "session/close", json!({"sessionId": session_id}))
+        .await;
+    peer.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned official DeepSeek Harness runtime"]
+async fn v1_resume_replaces_additional_directories_and_revokes_dropped_roots() {
+    let workspace = TempDir::new().unwrap();
+    let extra_a = extra_tempdir();
+    let extra_b = extra_tempdir();
+    let canonical_a = std::fs::canonicalize(extra_a.path()).unwrap();
+    let canonical_b = std::fs::canonicalize(extra_b.path()).unwrap();
+    let server = MessagesServer::scripted(
+        vec![
+            write_tool_response(&canonical_a.join("a1.txt"), "a1", "toolu_a1"),
+            text_response("done"),
+            write_tool_response(&canonical_a.join("a2.txt"), "a2", "toolu_a2"),
+            text_response("done"),
+            write_tool_response(&canonical_a.join("a3.txt"), "a3", "toolu_a3"),
+            text_response("done"),
+            write_tool_response(&canonical_b.join("b1.txt"), "b1", "toolu_b1"),
+            text_response("done"),
+            write_tool_response(&canonical_a.join("a4.txt"), "a4", "toolu_a4"),
+            text_response("done"),
+        ],
+        10,
+    )
+    .await;
+    let home = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let mut peer = Peer::spawn(home.path(), data.path(), &server.base_url).await;
+    peer.initialize(1).await;
+    let created = peer
+        .request(
+            2,
+            "session/new",
+            json!({
+                "cwd": workspace.path(),
+                "mcpServers": [],
+                "additionalDirectories": [canonical_a]
+            }),
+        )
+        .await;
+    let session_id = created["sessionId"].as_str().unwrap().to_string();
+    let prompt =
+        |text: &str| json!({"sessionId": session_id, "prompt": [{"type": "text", "text": text}]});
+    let result = peer.request(3, "session/prompt", prompt("Write a1")).await;
+    assert_eq!(result["stopReason"], "end_turn");
+    assert_eq!(
+        std::fs::read_to_string(canonical_a.join("a1.txt")).unwrap(),
+        "a1"
+    );
+    peer.request(4, "session/close", json!({"sessionId": session_id}))
+        .await;
+    peer.request(
+        5,
+        "session/resume",
+        json!({
+            "sessionId": session_id,
+            "cwd": workspace.path(),
+            "mcpServers": [],
+            "additionalDirectories": [canonical_a]
+        }),
+    )
+    .await;
+    let result = peer.request(6, "session/prompt", prompt("Write a2")).await;
+    assert_eq!(result["stopReason"], "end_turn");
+    assert_eq!(
+        std::fs::read_to_string(canonical_a.join("a2.txt")).unwrap(),
+        "a2"
+    );
+    peer.request(7, "session/close", json!({"sessionId": session_id}))
+        .await;
+    peer.request(
+        8,
+        "session/resume",
+        json!({
+            "sessionId": session_id,
+            "cwd": workspace.path(),
+            "mcpServers": [],
+            "additionalDirectories": []
+        }),
+    )
+    .await;
+    let listed = peer.request(9, "session/list", json!({})).await;
+    assert_eq!(
+        listed_directories(&listed, &session_id),
+        Some(vec![]),
+        "resume with no directories must replace the stored list: {listed}"
+    );
+    let result = peer.request(10, "session/prompt", prompt("Write a3")).await;
+    assert_eq!(result["stopReason"], "end_turn");
+    assert!(
+        !canonical_a.join("a3.txt").exists(),
+        "dropped root must no longer be writable"
+    );
+    peer.request(11, "session/close", json!({"sessionId": session_id}))
+        .await;
+    peer.request(
+        12,
+        "session/resume",
+        json!({
+            "sessionId": session_id,
+            "cwd": workspace.path(),
+            "mcpServers": [],
+            "additionalDirectories": [canonical_b]
+        }),
+    )
+    .await;
+    let listed = peer.request(13, "session/list", json!({})).await;
+    assert_eq!(
+        listed_directories(&listed, &session_id),
+        Some(vec![canonical_b.to_string_lossy().into_owned()]),
+        "resume must report the replacement root: {listed}"
+    );
+    let result = peer.request(14, "session/prompt", prompt("Write b1")).await;
+    assert_eq!(result["stopReason"], "end_turn");
+    assert_eq!(
+        std::fs::read_to_string(canonical_b.join("b1.txt")).unwrap(),
+        "b1"
+    );
+    peer.request(15, "session/close", json!({"sessionId": session_id}))
+        .await;
+    peer.request(
+        16,
+        "session/load",
+        json!({
+            "sessionId": session_id,
+            "cwd": workspace.path(),
+            "mcpServers": [],
+            "additionalDirectories": [canonical_a]
+        }),
+    )
+    .await;
+    let listed = peer.request(17, "session/list", json!({})).await;
+    assert_eq!(
+        listed_directories(&listed, &session_id),
+        Some(vec![canonical_a.to_string_lossy().into_owned()]),
+        "load must replace the stored roots: {listed}"
+    );
+    let result = peer.request(18, "session/prompt", prompt("Write a4")).await;
+    assert_eq!(result["stopReason"], "end_turn");
+    assert_eq!(
+        std::fs::read_to_string(canonical_a.join("a4.txt")).unwrap(),
+        "a4"
+    );
+    assert_eq!(server.requests().await, 10);
+    peer.request(19, "session/close", json!({"sessionId": session_id}))
+        .await;
+    peer.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned official DeepSeek Harness runtime"]
+async fn v1_fork_isolates_additional_directories_between_parent_and_child() {
+    let workspace = TempDir::new().unwrap();
+    let extra_a = extra_tempdir();
+    let extra_b = extra_tempdir();
+    let canonical_a = std::fs::canonicalize(extra_a.path()).unwrap();
+    let canonical_b = std::fs::canonicalize(extra_b.path()).unwrap();
+    let server = MessagesServer::scripted(
+        vec![
+            write_tool_response(&canonical_b.join("child.txt"), "child", "toolu_child"),
+            text_response("done"),
+            write_tool_response(
+                &canonical_b.join("parent-attempt.txt"),
+                "parent",
+                "toolu_parent",
+            ),
+            text_response("done"),
+            write_tool_response(
+                &canonical_a.join("child-attempt.txt"),
+                "child",
+                "toolu_child2",
+            ),
+            text_response("done"),
+        ],
+        6,
+    )
+    .await;
+    let home = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let mut peer = Peer::spawn(home.path(), data.path(), &server.base_url).await;
+    peer.initialize(1).await;
+    let created = peer
+        .request(
+            2,
+            "session/new",
+            json!({
+                "cwd": workspace.path(),
+                "mcpServers": [],
+                "additionalDirectories": [canonical_a]
+            }),
+        )
+        .await;
+    let parent_id = created["sessionId"].as_str().unwrap().to_string();
+    let forked = peer
+        .request(
+            3,
+            "session/fork",
+            json!({
+                "sessionId": parent_id,
+                "cwd": workspace.path(),
+                "mcpServers": [],
+                "additionalDirectories": [canonical_b]
+            }),
+        )
+        .await;
+    let child_id = forked["sessionId"].as_str().unwrap().to_string();
+    let listed = peer.request(4, "session/list", json!({})).await;
+    assert_eq!(
+        listed_directories(&listed, &parent_id),
+        Some(vec![canonical_a.to_string_lossy().into_owned()]),
+        "parent must keep its own root: {listed}"
+    );
+    assert_eq!(
+        listed_directories(&listed, &child_id),
+        Some(vec![canonical_b.to_string_lossy().into_owned()]),
+        "child must list its fork root: {listed}"
+    );
+    let result = peer
+        .request(
+            5,
+            "session/prompt",
+            json!({"sessionId": child_id, "prompt": [{"type": "text", "text": "Write child"}]}),
+        )
+        .await;
+    assert_eq!(result["stopReason"], "end_turn");
+    assert_eq!(
+        std::fs::read_to_string(canonical_b.join("child.txt")).unwrap(),
+        "child"
+    );
+    let result = peer
+        .request(
+            6,
+            "session/prompt",
+            json!({"sessionId": parent_id, "prompt": [{"type": "text", "text": "Write parent"}]}),
+        )
+        .await;
+    assert_eq!(result["stopReason"], "end_turn");
+    assert!(
+        !canonical_b.join("parent-attempt.txt").exists(),
+        "parent must not write into the child's root"
+    );
+    let result = peer
+        .request(
+            7,
+            "session/prompt",
+            json!({"sessionId": child_id, "prompt": [{"type": "text", "text": "Write child again"}]}),
+        )
+        .await;
+    assert_eq!(result["stopReason"], "end_turn");
+    assert!(
+        !canonical_a.join("child-attempt.txt").exists(),
+        "child must not write into the parent's root"
+    );
+    assert_eq!(server.requests().await, 6);
+    peer.request(8, "session/close", json!({"sessionId": child_id}))
+        .await;
+    peer.request(9, "session/close", json!({"sessionId": parent_id}))
+        .await;
+    peer.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned official DeepSeek Harness runtime"]
+async fn v1_invalid_additional_directories_are_rejected_before_open() {
+    let server = MessagesServer::text("unused", 1).await;
+    let home = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let workspace = TempDir::new().unwrap();
+    let file = workspace.path().join("file.txt");
+    std::fs::write(&file, "not a directory").unwrap();
+    let missing = workspace.path().join("missing");
+    let mut peer = Peer::spawn(home.path(), data.path(), &server.base_url).await;
+    peer.initialize(1).await;
+    for (index, directories) in [
+        json!(["relative/dir"]),
+        json!([missing.clone()]),
+        json!([file.clone()]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let error = peer
+            .request_error(
+                10 + index as u64,
+                "session/new",
+                json!({
+                    "cwd": workspace.path(),
+                    "mcpServers": [],
+                    "additionalDirectories": directories
+                }),
+            )
+            .await;
+        assert!(
+            error["code"].is_number(),
+            "invalid roots must fail: {error}"
+        );
+    }
+    let created = peer
+        .request(
+            20,
+            "session/new",
+            json!({"cwd": workspace.path(), "mcpServers": [], "additionalDirectories": []}),
+        )
+        .await;
+    let session_id = created["sessionId"].as_str().unwrap().to_string();
+    peer.request(21, "session/close", json!({"sessionId": session_id}))
+        .await;
+    let error = peer
+        .request_error(
+            22,
+            "session/resume",
+            json!({
+                "sessionId": session_id,
+                "cwd": workspace.path(),
+                "mcpServers": [],
+                "additionalDirectories": [missing.clone()]
+            }),
+        )
+        .await;
+    assert!(
+        error["code"].is_number(),
+        "invalid resume roots must fail: {error}"
+    );
+    peer.request(
+        23,
+        "session/resume",
+        json!({"sessionId": session_id, "cwd": workspace.path(), "mcpServers": []}),
+    )
+    .await;
+    let error = peer
+        .request_error(
+            24,
+            "session/fork",
+            json!({
+                "sessionId": session_id,
+                "cwd": workspace.path(),
+                "mcpServers": [],
+                "additionalDirectories": [missing.clone()]
+            }),
+        )
+        .await;
+    assert!(
+        error["code"].is_number(),
+        "invalid fork roots must fail: {error}"
+    );
+    peer.request(25, "session/close", json!({"sessionId": session_id}))
         .await;
     peer.shutdown().await;
 }
@@ -989,6 +1475,66 @@ fn tool_write_response_with_usage(usage: &Value) -> Vec<Value> {
         json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":usage["outputTokens"]}}),
         json!({"type":"message_stop"}),
     ]
+}
+
+/// A tempdir outside the sandbox's always-writable temp areas (`/tmp` and
+/// `os.tmpdir()`): a granted root under one of those stays writable with or
+/// without its grant, so revocation and isolation could not be observed.
+fn extra_tempdir() -> TempDir {
+    tempfile::Builder::new()
+        .prefix("dsh-acp-extra-")
+        .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+        .unwrap()
+}
+
+/// The `additionalDirectories` a `session/list` response reports for one
+/// session: `Some` of the wire list (empty when the field is omitted), or
+/// `None` when the session is not listed at all.
+fn listed_directories(listed: &Value, session_id: &str) -> Option<Vec<String>> {
+    let session = listed["sessions"]
+        .as_array()?
+        .iter()
+        .find(|session| session["sessionId"] == session_id)?;
+    Some(
+        session["additionalDirectories"]
+            .as_array()
+            .map(|directories| {
+                directories
+                    .iter()
+                    .filter_map(|directory| directory.as_str().map(ToOwned::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    )
+}
+
+/// A tool-call response with no sandbox escalation, so the call runs under
+/// the session's `workspace-write` policy and its writable roots.
+fn tool_call_response(id: &str, name: &str, input: &Value) -> Vec<Value> {
+    vec![
+        json!({"type":"message_start","message":{"id":"msg_tool","model":"deepseek-v4-flash","usage":{"input_tokens":3,"output_tokens":0}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":id,"name":name,"input":{}}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":input.to_string()}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":3}}),
+        json!({"type":"message_stop"}),
+    ]
+}
+
+fn write_tool_response(file_path: &Path, content: &str, id: &str) -> Vec<Value> {
+    tool_call_response(
+        id,
+        "write",
+        &json!({"file_path": file_path.to_string_lossy(), "content": content}),
+    )
+}
+
+fn bash_tool_response(command: &str, id: &str) -> Vec<Value> {
+    tool_call_response(
+        id,
+        "bash",
+        &json!({"description": "Write a file in the extra root", "command": command}),
+    )
 }
 
 fn usage_updates(peer: &Peer) -> Vec<u64> {
