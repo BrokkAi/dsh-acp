@@ -10,6 +10,7 @@
  */
 
 import { createRequire } from 'node:module'
+import { realpathSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -160,6 +161,25 @@ export function apply(ctx) {
     disposeDisposers(disposers)
   }
 
+  // Rust canonicalization yields `\\?\` verbatim paths on Windows, while
+  // `fs.realpathSync.native` strips that prefix for standard paths and retains
+  // it for some long/volume paths. Align only a matching verbatim prefix so
+  // symlink or junction swaps still fail closed with SANDBOX_INVALID_ROOT.
+  const matchWindowsVerbatimSpelling = (dir) => {
+    if (process.platform !== 'win32') return dir
+    let physical
+    try {
+      physical = realpathSync.native(dir)
+    } catch {
+      return dir
+    }
+    if (path.win32.relative(dir, physical) === '') return dir
+    const stripped = dir.startsWith('\\\\?\\UNC\\')
+      ? `\\\\${dir.slice(8)}`
+      : (dir.startsWith('\\\\?\\') && /^[A-Za-z]:/.test(dir.slice(4)) ? dir.slice(4) : dir)
+    return path.win32.relative(stripped, physical) === '' ? physical : dir
+  }
+
   const applyAdditionalRoots = (id, agent, rawRoots) => {
     if (rawRoots !== undefined && (!Array.isArray(rawRoots)
       || rawRoots.some((root) => typeof root !== 'string' || root.length === 0))) {
@@ -174,7 +194,9 @@ export function apply(ctx) {
     if (policy === undefined) throw new Error('sandbox policy is not composed in this DSH profile')
     const next = []
     try {
-      for (const dir of roots) next.push(policy.registerWritableRoot(agent.session, dir))
+      for (const dir of roots) {
+        next.push(policy.registerWritableRoot(agent.session, matchWindowsVerbatimSpelling(dir)))
+      }
     } catch (error) {
       try {
         disposeDisposers(next)
@@ -324,35 +346,44 @@ export function apply(ctx) {
         if (typeof cwd !== 'string' || cwd.length === 0) throw new TypeError('cwd is required')
         await ensureInitialized(cwd)
         const sourceWasLive = record(sourceId) !== undefined
-        if (!sourceWasLive) await server.resume({ sessionId: sourceId })
-        const source = liveAgent(sourceId)
-        const events = source.session.snapshotEvents()
-        const boundary = typeof params?.boundary === 'number' ? params.boundary : events.at(-1)?.seq
-        const seed = boundary === undefined ? [] : buildForkSeed(events, boundary)
-        const selection = modelSelection(params)
-        const handle = await ctx.agents.create({
-          sessionId: childId,
-          meta: {
-            cwd,
-            parentSession: sourceId,
-            isSeeded: boundary !== undefined,
-          },
-          ...boundary === undefined ? {} : {
-            seed,
-            inheritedEventCount: boundary + 1,
-            parentSource: {
-              sessionId: sourceId,
-              endSeq: boundary + 1,
+        let selection
+        try {
+          if (!sourceWasLive) await server.resume({ sessionId: sourceId })
+          const source = liveAgent(sourceId)
+          const events = source.session.snapshotEvents()
+          const boundary = typeof params?.boundary === 'number' ? params.boundary : events.at(-1)?.seq
+          const seed = boundary === undefined ? [] : buildForkSeed(events, boundary)
+          selection = modelSelection(params)
+          const handle = await ctx.agents.create({
+            sessionId: childId,
+            meta: {
+              cwd,
+              parentSession: sourceId,
+              isSeeded: boundary !== undefined,
             },
-          },
-          agentOptions: selection,
-        })
-        if (!sourceWasLive) {
-          const sourceRecord = record(sourceId)
-          server.sessions.delete(sourceId)
-          await sourceRecord?.handle.dispose()
+            ...boundary === undefined ? {} : {
+              seed,
+              inheritedEventCount: boundary + 1,
+              parentSource: {
+                sessionId: sourceId,
+                endSeq: boundary + 1,
+              },
+            },
+            agentOptions: selection,
+          })
+          // Register child before disposing a transiently resumed source so a
+          // source-disposal throw cannot orphan the newly created child handle.
+          server.sessions.set(childId, { handle, failure: undefined, disposal: undefined })
+        } finally {
+          if (!sourceWasLive) {
+            const sourceRecord = record(sourceId)
+            if (sourceRecord !== undefined) {
+              server.sessions.delete(sourceId)
+              server.sessionCreations.delete(sourceId)
+              await sourceRecord.handle.dispose()
+            }
+          }
         }
-        server.sessions.set(childId, { handle, failure: undefined, disposal: undefined })
         const child = liveAgent(childId)
         selectModel(child, params)
         const options = await configOptions(child)

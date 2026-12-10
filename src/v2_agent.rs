@@ -724,6 +724,18 @@ impl V2Harness {
         {
             return responder.respond_with_error(error);
         }
+        let _lifecycle = runtime.lifecycle.lock().await;
+        if runtime
+            .state
+            .lock()
+            .await
+            .active_prompt
+            .load(Ordering::Acquire)
+        {
+            return responder.respond_with_error(
+                Error::invalid_request().data("cannot resume a session with active work"),
+            );
+        }
         let instructions = {
             let state = runtime.state.lock().await;
             if state.record.cwd != requested_cwd {

@@ -102,7 +102,7 @@ preserved for ACP v1.
   and they do not propagate automatically to DSH-spawned subagents. Native DSH
   `AGENTS.md` discovery stays rooted at the session workspace root, while the
   `dsh-acp` projection also reads `AGENTS.md` from extra roots. Deleting or
-  symlink-swapping a granted root mid-session fails subsequent
+  symlink-swapping a granted root mid-session fails subsequent DSH-enforced
   `workspace-write` calls closed with `SANDBOX_INVALID_ROOT`. On Windows, file
   tools honor extra grants while sandboxed bash/pwsh subprocesses do not.
 - Provider switching is accepted by the ACP compatibility surface, but deep

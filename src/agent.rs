@@ -255,12 +255,12 @@ impl Harness {
 }
 
 /// Formats canonical additional directories for the DSH bridge's
-/// `additionalWritableRoots` payload. DSH compares each grant's spelling
-/// against `fs.realpathSync.native`, so a Windows verbatim prefix produced by
-/// Rust canonicalization is stripped for the payload only; stored paths keep
-/// their canonical form. Exact formatted duplicates are dropped in order.
+/// `additionalWritableRoots` payload. Exact canonical duplicates are dropped in
+/// order while preserving canonical spelling (the plugin aligns Windows
+/// verbatim prefixes strictly against `fs.realpathSync.native`).
 pub(crate) fn dsh_writable_roots(roots: &[std::path::PathBuf]) -> Result<Vec<String>, Error> {
     let mut formatted = Vec::with_capacity(roots.len());
+    let mut seen = std::collections::HashSet::new();
     for root in roots {
         let path = root.to_str().ok_or_else(|| {
             Error::invalid_params().data(format!(
@@ -268,24 +268,11 @@ pub(crate) fn dsh_writable_roots(roots: &[std::path::PathBuf]) -> Result<Vec<Str
                 root.display()
             ))
         })?;
-        formatted.push(strip_verbatim_prefix(path));
+        if seen.insert(path) {
+            formatted.push(path.to_string());
+        }
     }
-    let mut seen = std::collections::HashSet::new();
-    formatted.retain(|path| seen.insert(path.clone()));
     Ok(formatted)
-}
-
-fn strip_verbatim_prefix(path: &str) -> String {
-    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = path.strip_prefix(r"\\?\")
-        && rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-        && rest.as_bytes().get(1) == Some(&b':')
-    {
-        rest.to_string()
-    } else {
-        path.to_string()
-    }
 }
 
 fn dsh_reasoning_effort(effort: ReasoningEffort) -> &'static str {
@@ -985,6 +972,7 @@ impl Harness {
             Ok(cwd) => cwd,
             Err(error) => return responder.respond_with_error(error),
         };
+        let _lifecycle = runtime.lifecycle.lock().await;
         if runtime
             .state
             .lock()
@@ -1110,6 +1098,7 @@ impl Harness {
             Ok(cwd) => cwd,
             Err(error) => return responder.respond_with_error(error),
         };
+        let _lifecycle = runtime.lifecycle.lock().await;
         if runtime
             .state
             .lock()
@@ -1753,6 +1742,7 @@ impl Harness {
         };
         let cancellation = CancellationToken::new();
         {
+            let _lifecycle = runtime.lifecycle.lock().await;
             let mut state = runtime.state.lock().await;
             if state.active_prompt.load(Ordering::Acquire) {
                 return responder.respond_with_error(
@@ -4912,29 +4902,14 @@ mod tests {
     }
 
     #[test]
-    fn writable_roots_strip_windows_verbatim_prefixes() {
-        assert_eq!(
-            strip_verbatim_prefix(r"\\?\C:\work\extra"),
-            r"C:\work\extra"
-        );
-        assert_eq!(
-            strip_verbatim_prefix(r"\\?\UNC\server\share\extra"),
-            r"\\server\share\extra"
-        );
-        assert_eq!(
-            strip_verbatim_prefix(r"\\?\Volume{1234}\extra"),
-            r"\\?\Volume{1234}\extra"
-        );
-        assert_eq!(strip_verbatim_prefix(r"C:\work\extra"), r"C:\work\extra");
-        assert_eq!(strip_verbatim_prefix("/extra/a"), "/extra/a");
-        assert_eq!(
-            dsh_writable_roots(&[
-                std::path::PathBuf::from(r"\\?\C:\work\extra"),
-                std::path::PathBuf::from(r"C:\work\extra"),
-            ])
-            .unwrap(),
-            [r"C:\work\extra"]
-        );
+    fn writable_roots_preserve_canonical_windows_spelling() {
+        let roots = dsh_writable_roots(&[
+            std::path::PathBuf::from(r"\\?\C:\work\extra"),
+            std::path::PathBuf::from(r"\\?\UNC\server\share\extra"),
+            std::path::PathBuf::from(r"\\?\C:\work\extra"),
+        ])
+        .unwrap();
+        assert_eq!(roots, [r"\\?\C:\work\extra", r"\\?\UNC\server\share\extra"]);
     }
 
     #[cfg(unix)]
