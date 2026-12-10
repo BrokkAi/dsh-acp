@@ -31,7 +31,10 @@ use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    agent::{Harness, record_dsh_usage, reject_duplicate_config_ids, steering_params, typed_json},
+    agent::{
+        Harness, dsh_writable_roots, record_dsh_usage, reject_duplicate_config_ids,
+        steering_params, typed_json,
+    },
     auth_status,
     config::ReasoningEffort,
     deepseek::{Completion, StreamEvent},
@@ -345,6 +348,7 @@ impl V2Harness {
             prompt_capabilities = prompt_capabilities.image(v2::PromptImageCapabilities::new());
         }
         let session_capabilities = v2::SessionCapabilities::new()
+            .additional_directories(v2::SessionAdditionalDirectoriesCapabilities::new())
             .prompt(prompt_capabilities)
             .mcp(
                 v2::McpCapabilities::new()
@@ -534,9 +538,6 @@ impl V2Harness {
         if !self.initialized.load(Ordering::Acquire) {
             return responder.respond_with_error(Error::invalid_request().data("initialize first"));
         }
-        if let Err(error) = reject_additional_paths(&request.additional_directories) {
-            return responder.respond_with_error(error);
-        }
         let system_prompt = match v2_client_system_prompt(request.system_prompt.as_ref()) {
             Ok(prompt) => prompt,
             Err(error) => return responder.respond_with_error(error),
@@ -560,7 +561,11 @@ impl V2Harness {
         };
         if let Err(error) = self
             .base
-            .open_dsh_session(&runtime.snapshot().await, false)
+            .open_dsh_session(
+                &runtime.snapshot().await,
+                false,
+                &runtime.snapshot().await.additional_directories,
+            )
             .await
         {
             let id = runtime.snapshot().await.id;
@@ -622,14 +627,14 @@ impl V2Harness {
             },
             None => 0,
         };
-        let local_titles = self
-            .base
-            .store
-            .list(None)
-            .await
-            .unwrap_or_default()
+        let local_records = self.base.store.list(None).await.unwrap_or_default();
+        let local_titles = local_records
+            .iter()
+            .filter_map(|record| record.title.clone().map(|title| (record.id.clone(), title)))
+            .collect::<std::collections::HashMap<_, _>>();
+        let local_directories = local_records
             .into_iter()
-            .filter_map(|record| record.title.map(|title| (record.id, title)))
+            .map(|record| (record.id, record.additional_directories))
             .collect::<std::collections::HashMap<_, _>>();
         let runtime = match self.base.dsh.get().await {
             Ok(runtime) => runtime,
@@ -665,7 +670,14 @@ impl V2Harness {
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned)
                     .or_else(|| local_titles.get(&id).cloned());
-                let mut info = v2::SessionInfo::new(id, cwd);
+                let mut info = v2::SessionInfo::new(id.clone(), cwd);
+                if let Some(directories) = local_directories.get(&id) {
+                    info = info.additional_directories(
+                        directories
+                            .iter()
+                            .map(|directory| v2::AbsolutePath::new(directory.clone())),
+                    );
+                }
                 if let Some(title) = title {
                     info = info.title(title);
                 }
@@ -699,9 +711,6 @@ impl V2Harness {
         if let Err(error) = validate_initial_config(&request.config_options) {
             return responder.respond_with_error(error);
         }
-        if let Err(error) = reject_additional_paths(&request.additional_directories) {
-            return responder.respond_with_error(error);
-        }
         let runtime = match self.base.store.get(&request.session_id.to_string()).await {
             Ok(runtime) => runtime,
             Err(error) => return responder.respond_with_error(error),
@@ -714,6 +723,18 @@ impl V2Harness {
         if let Err(error) = crate::session::validate_roots(&request.cwd.0, &additional_directories)
         {
             return responder.respond_with_error(error);
+        }
+        let _lifecycle = runtime.lifecycle.lock().await;
+        if runtime
+            .state
+            .lock()
+            .await
+            .active_prompt
+            .load(Ordering::Acquire)
+        {
+            return responder.respond_with_error(
+                Error::invalid_request().data("cannot resume a session with active work"),
+            );
         }
         let instructions = {
             let state = runtime.state.lock().await;
@@ -735,7 +756,11 @@ impl V2Harness {
         };
         if let Err(error) = self
             .base
-            .open_dsh_session(&runtime.snapshot().await, true)
+            .open_dsh_session(
+                &runtime.snapshot().await,
+                true,
+                instructions.additional_directories(),
+            )
             .await
         {
             return responder.respond_with_error(error);
@@ -817,9 +842,6 @@ impl V2Harness {
         if let Err(error) = validate_initial_config(&request.config_options) {
             return responder.respond_with_error(error);
         }
-        if let Err(error) = reject_additional_paths(&request.additional_directories) {
-            return responder.respond_with_error(error);
-        }
         let source_runtime = match self.base.store.get(&request.session_id.to_string()).await {
             Ok(runtime) => runtime,
             Err(error) => return responder.respond_with_error(error),
@@ -866,6 +888,14 @@ impl V2Harness {
             Err(error) => return responder.respond_with_error(error),
         };
         let runtime_id = runtime.snapshot().await.id;
+        let child_roots = match dsh_writable_roots(&runtime.snapshot().await.additional_directories)
+        {
+            Ok(roots) => roots,
+            Err(error) => {
+                let _ = self.base.store.delete(&runtime_id).await;
+                return responder.respond_with_error(error);
+            }
+        };
         let fork = match self.base.dsh.get().await {
             Ok(dsh) => {
                 dsh.request(
@@ -878,6 +908,7 @@ impl V2Harness {
                         "model": source.config.model,
                         "reasoningEffort": dsh_effort(source.config.reasoning_effort),
                         "permissionMode": source.config.permission_mode.as_str(),
+                        "additionalWritableRoots": child_roots,
                     }),
                 )
                 .await
@@ -1795,7 +1826,11 @@ impl V2Harness {
             SessionUpdate::StateUpdate(StateUpdate::Running(RunningStateUpdate::new())),
         );
         let record = runtime.snapshot().await;
-        if let Err(error) = self.base.open_dsh_session(&record, false).await {
+        if let Err(error) = self
+            .base
+            .open_dsh_session(&record, false, &record.additional_directories)
+            .await
+        {
             self.finish_dsh_v2(
                 &runtime,
                 &session_id,
@@ -4170,15 +4205,6 @@ fn absolute_paths(paths: Vec<v2::AbsolutePath>) -> Vec<PathBuf> {
         .into_iter()
         .map(v2::AbsolutePath::into_inner)
         .collect()
-}
-
-fn reject_additional_paths(paths: &[v2::AbsolutePath]) -> Result<(), Error> {
-    if paths.is_empty() {
-        Ok(())
-    } else {
-        Err(Error::invalid_params()
-            .data("additionalDirectories is not supported by the pinned DSH runtime"))
-    }
 }
 
 fn v2_client_system_prompt(

@@ -82,6 +82,9 @@ accepts stdio and Streamable HTTP transports only.
 DSH owns the durable execution log and model-visible history. Rust owns the ACP
 projection required for v1 replay and v2 entity updates. Replay reads the Rust
 projection; resume restores the same session ID in DSH and validates the cwd.
+`additionalDirectories` are stored in the ACP projection, reported by
+`session/list`, and re-registered with the DSH sandbox on open, load, resume,
+and fork.
 
 ## Steering
 
@@ -91,8 +94,17 @@ preserved for ACP v1.
 
 ## Known limitations
 
-- DSH currently exposes one workspace root per session. `additionalDirectories`
-  is rejected and not advertised.
+- `additionalDirectories` is advertised and supported on session open, load,
+  resume, and fork in both protocol versions. Entries are canonicalized to
+  physical paths before use; load and resume replace the stored list. Grants
+  are runtime-only and re-applied on resume. They widen writes only under the
+  `workspace-write` (`ask`) mode: they grant nothing under `deny` (read-only),
+  and they do not propagate automatically to DSH-spawned subagents. Native DSH
+  `AGENTS.md` discovery stays rooted at the session workspace root, while the
+  `dsh-acp` projection also reads `AGENTS.md` from extra roots. Deleting or
+  symlink-swapping a granted root mid-session fails subsequent DSH-enforced
+  `workspace-write` calls closed with `SANDBOX_INVALID_ROOT`. On Windows, file
+  tools honor extra grants while sandboxed bash/pwsh subprocesses do not.
 - Provider switching is accepted by the ACP compatibility surface, but deep
   runtime provider reconfiguration remains limited by what the pinned DSH SDK
   profile exposes.

@@ -24,12 +24,12 @@ use agent_client_protocol::{
         PlanEntry, PlanEntryPriority, PlanEntryStatus, PromptCapabilities, PromptRequest,
         PromptResponse, ProviderCurrentConfig, ProviderId, ProviderInfo, ProvidersCapabilities,
         RequestPermissionOutcome, RequestPermissionRequest, ResumeSessionRequest,
-        ResumeSessionResponse, SelectedPermissionOutcome, SessionCapabilities,
-        SessionCloseCapabilities, SessionConfigOption, SessionConfigOptionCategory,
-        SessionConfigOptionValue, SessionConfigSelectOption, SessionDeleteCapabilities,
-        SessionForkCapabilities, SessionId, SessionInfo, SessionInfoUpdate,
-        SessionListCapabilities, SessionMode, SessionModeId, SessionModeState, SessionNotification,
-        SessionResumeCapabilities, SessionSystemPromptCapabilities,
+        ResumeSessionResponse, SelectedPermissionOutcome, SessionAdditionalDirectoriesCapabilities,
+        SessionCapabilities, SessionCloseCapabilities, SessionConfigOption,
+        SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOption,
+        SessionDeleteCapabilities, SessionForkCapabilities, SessionId, SessionInfo,
+        SessionInfoUpdate, SessionListCapabilities, SessionMode, SessionModeId, SessionModeState,
+        SessionNotification, SessionResumeCapabilities, SessionSystemPromptCapabilities,
         SessionSystemPromptModeCapabilities, SessionSystemPromptOverrideCapabilities,
         SetProviderRequest, SetProviderResponse, SetSessionConfigOptionRequest,
         SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse, StopReason,
@@ -181,6 +181,7 @@ impl Harness {
         &self,
         record: &SessionRecord,
         resume: bool,
+        additional_directories: &[std::path::PathBuf],
     ) -> Result<(), Error> {
         let runtime = self.dsh.get().await?;
         let mut initialize = json!({
@@ -199,6 +200,7 @@ impl Harness {
             "provider": "deepseek-official",
             "model": record.config.model,
             "reasoningEffort": dsh_reasoning_effort(record.config.reasoning_effort),
+            "additionalWritableRoots": dsh_writable_roots(additional_directories)?,
         });
         if let Some(max_tokens) = self.config.max_tokens {
             session["maxTokens"] = json!(max_tokens);
@@ -250,6 +252,27 @@ impl Harness {
             .await?;
         Ok(())
     }
+}
+
+/// Formats canonical additional directories for the DSH bridge's
+/// `additionalWritableRoots` payload. Exact canonical duplicates are dropped in
+/// order while preserving canonical spelling (the plugin aligns Windows
+/// verbatim prefixes strictly against `fs.realpathSync.native`).
+pub(crate) fn dsh_writable_roots(roots: &[std::path::PathBuf]) -> Result<Vec<String>, Error> {
+    let mut formatted = Vec::with_capacity(roots.len());
+    let mut seen = std::collections::HashSet::new();
+    for root in roots {
+        let path = root.to_str().ok_or_else(|| {
+            Error::invalid_params().data(format!(
+                "additional directory is not valid UTF-8: {}",
+                root.display()
+            ))
+        })?;
+        if seen.insert(path) {
+            formatted.push(path.to_string());
+        }
+    }
+    Ok(formatted)
 }
 
 fn dsh_reasoning_effort(effort: ReasoningEffort) -> &'static str {
@@ -577,15 +600,6 @@ pub(crate) fn reject_duplicate_config_ids(
     Ok(())
 }
 
-fn reject_additional_directories(directories: &[std::path::PathBuf]) -> Result<(), Error> {
-    if directories.is_empty() {
-        Ok(())
-    } else {
-        Err(Error::invalid_params()
-            .data("additionalDirectories is not supported by the pinned DSH runtime"))
-    }
-}
-
 /// Serializes a typed SDK response for a request handled as JSON.
 pub(crate) fn typed_json(response: impl serde::Serialize) -> Result<Value, Error> {
     serde_json::to_value(response).map_err(Error::into_internal_error)
@@ -658,6 +672,7 @@ impl Harness {
         self.initialized.store(true, Ordering::Release);
 
         let session_capabilities = SessionCapabilities::new()
+            .additional_directories(SessionAdditionalDirectoriesCapabilities::new())
             .list(SessionListCapabilities::new())
             .delete(SessionDeleteCapabilities::new())
             .resume(SessionResumeCapabilities::new())
@@ -859,9 +874,6 @@ impl Harness {
         if !self.initialized.load(Ordering::Acquire) {
             return responder.respond_with_error(Error::invalid_request().data("initialize first"));
         }
-        if let Err(error) = reject_additional_directories(&request.additional_directories) {
-            return responder.respond_with_error(error);
-        }
         let system_prompt = match client_system_prompt(request.system_prompt.as_ref()) {
             Ok(prompt) => prompt,
             Err(error) => return responder.respond_with_error(error),
@@ -888,7 +900,11 @@ impl Harness {
             Err(error) => return responder.respond_with_error(error),
         };
         if let Err(error) = self
-            .open_dsh_session(&runtime.snapshot().await, false)
+            .open_dsh_session(
+                &runtime.snapshot().await,
+                false,
+                &runtime.snapshot().await.additional_directories,
+            )
             .await
         {
             let _ = self.close_dsh_session(&runtime.snapshot().await.id).await;
@@ -940,9 +956,6 @@ impl Harness {
             Ok(prompt) => prompt,
             Err(error) => return responder.respond_with_error(error),
         };
-        if let Err(error) = reject_additional_directories(&request.additional_directories) {
-            return responder.respond_with_error(error);
-        }
         if let Err(error) = reject_duplicate_config_ids(
             request
                 .config_options
@@ -959,6 +972,7 @@ impl Harness {
             Ok(cwd) => cwd,
             Err(error) => return responder.respond_with_error(error),
         };
+        let _lifecycle = runtime.lifecycle.lock().await;
         if runtime
             .state
             .lock()
@@ -993,7 +1007,14 @@ impl Harness {
                 Err(error) => return responder.respond_with_error(error),
             }
         };
-        if let Err(error) = self.open_dsh_session(&runtime.snapshot().await, true).await {
+        if let Err(error) = self
+            .open_dsh_session(
+                &runtime.snapshot().await,
+                true,
+                instructions.additional_directories(),
+            )
+            .await
+        {
             return responder.respond_with_error(error);
         }
         // A load whose MCP servers fail to connect leaves the session as it was.
@@ -1061,9 +1082,6 @@ impl Harness {
             Ok(prompt) => prompt,
             Err(error) => return responder.respond_with_error(error),
         };
-        if let Err(error) = reject_additional_directories(&request.additional_directories) {
-            return responder.respond_with_error(error);
-        }
         if let Err(error) = reject_duplicate_config_ids(
             request
                 .config_options
@@ -1080,6 +1098,7 @@ impl Harness {
             Ok(cwd) => cwd,
             Err(error) => return responder.respond_with_error(error),
         };
+        let _lifecycle = runtime.lifecycle.lock().await;
         if runtime
             .state
             .lock()
@@ -1114,7 +1133,14 @@ impl Harness {
                 Err(error) => return responder.respond_with_error(error),
             }
         };
-        if let Err(error) = self.open_dsh_session(&runtime.snapshot().await, true).await {
+        if let Err(error) = self
+            .open_dsh_session(
+                &runtime.snapshot().await,
+                true,
+                instructions.additional_directories(),
+            )
+            .await
+        {
             return responder.respond_with_error(error);
         }
         // A resume whose MCP servers fail to connect leaves the session as it
@@ -1168,9 +1194,6 @@ impl Harness {
         responder: agent_client_protocol::v1::Responder<ForkSessionResponse>,
         connection: ConnectionTo<Client>,
     ) -> agent_client_protocol::Result<()> {
-        if let Err(error) = reject_additional_directories(&request.additional_directories) {
-            return responder.respond_with_error(error);
-        }
         if let Err(error) = reject_duplicate_config_ids(
             request
                 .config_options
@@ -1224,6 +1247,14 @@ impl Harness {
             Err(error) => return responder.respond_with_error(error),
         };
         let runtime_id = runtime.snapshot().await.id;
+        let child_roots = match dsh_writable_roots(&runtime.snapshot().await.additional_directories)
+        {
+            Ok(roots) => roots,
+            Err(error) => {
+                let _ = self.store.delete(&runtime_id).await;
+                return responder.respond_with_error(error);
+            }
+        };
         let fork = match self.dsh.get().await {
             Ok(dsh) => {
                 dsh.request(
@@ -1236,6 +1267,7 @@ impl Harness {
                         "model": source.config.model,
                         "reasoningEffort": dsh_reasoning_effort(source.config.reasoning_effort),
                         "permissionMode": source.config.permission_mode.as_str(),
+                        "additionalWritableRoots": child_roots,
                     }),
                 )
                 .await
@@ -1268,6 +1300,7 @@ impl Harness {
             refresh
         };
         if let Err(error) = refresh {
+            let _ = self.close_dsh_session(&runtime_id).await;
             let _ = self.store.delete(&runtime_id).await;
             return responder.respond_with_error(error);
         }
@@ -1279,16 +1312,19 @@ impl Harness {
             )
             .await
         {
+            let _ = self.close_dsh_session(&runtime_id).await;
             let _ = self.store.delete(&runtime_id).await;
             return responder.respond_with_error(error);
         }
         self.apply_initial_config(&runtime, &request.config_options)
             .await;
         if let Err(error) = self.sync_dsh_config(&runtime.snapshot().await).await {
+            let _ = self.close_dsh_session(&runtime_id).await;
             let _ = self.store.delete(&runtime_id).await;
             return responder.respond_with_error(error);
         }
         if let Err(error) = self.store.save(&runtime).await {
+            let _ = self.close_dsh_session(&runtime_id).await;
             let _ = self.store.delete(&runtime_id).await;
             return responder.respond_with_error(error);
         }
@@ -1322,13 +1358,14 @@ impl Harness {
             },
             None => 0,
         };
-        let local_titles = self
-            .store
-            .list(None)
-            .await
-            .unwrap_or_default()
+        let local_records = self.store.list(None).await.unwrap_or_default();
+        let local_titles = local_records
+            .iter()
+            .filter_map(|record| record.title.clone().map(|title| (record.id.clone(), title)))
+            .collect::<std::collections::HashMap<_, _>>();
+        let local_directories = local_records
             .into_iter()
-            .filter_map(|record| record.title.map(|title| (record.id, title)))
+            .map(|record| (record.id, record.additional_directories))
             .collect::<std::collections::HashMap<_, _>>();
         let listed = match self.dsh.get().await {
             Ok(runtime) => {
@@ -1356,7 +1393,10 @@ impl Harness {
                 let id = record.get("sessionId")?.as_str()?.to_string();
                 let cwd = record.get("cwd")?.as_str()?.to_string();
                 let local_title = local_titles.get(&id).cloned();
-                let mut info = SessionInfo::new(id, cwd);
+                let mut info = SessionInfo::new(id.clone(), cwd);
+                if let Some(directories) = local_directories.get(&id) {
+                    info = info.additional_directories(directories.clone());
+                }
                 let dsh_title = record
                     .get("title")
                     .and_then(Value::as_str)
@@ -1702,6 +1742,7 @@ impl Harness {
         };
         let cancellation = CancellationToken::new();
         {
+            let _lifecycle = runtime.lifecycle.lock().await;
             let mut state = runtime.state.lock().await;
             if state.active_prompt.load(Ordering::Acquire) {
                 return responder.respond_with_error(
@@ -2459,7 +2500,8 @@ impl Harness {
                 "the DeepSeek provider is disabled for this connection; authenticate first",
             ));
         }
-        self.open_dsh_session(&record, false).await?;
+        self.open_dsh_session(&record, false, &record.additional_directories)
+            .await?;
         let dsh = self.dsh.get().await?;
         let mut events = dsh.subscribe();
         let mut requests = dsh.subscribe_requests();
@@ -4843,5 +4885,41 @@ mod tests {
         assert_eq!(turn_usage.prompt_cache_write_tokens, 1);
         assert_eq!(record.usage.total_tokens, 55);
         assert_eq!(record.context_used, 13);
+    }
+
+    #[test]
+    fn writable_roots_dedupe_preserving_order() {
+        let roots = dsh_writable_roots(&[
+            std::path::PathBuf::from("/extra/a"),
+            std::path::PathBuf::from("/extra/b"),
+            std::path::PathBuf::from("/extra/a"),
+            std::path::PathBuf::from("/extra/b"),
+            std::path::PathBuf::from("/extra/c"),
+        ])
+        .unwrap();
+        assert_eq!(roots, ["/extra/a", "/extra/b", "/extra/c"]);
+        assert!(dsh_writable_roots(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn writable_roots_preserve_canonical_windows_spelling() {
+        let roots = dsh_writable_roots(&[
+            std::path::PathBuf::from(r"\\?\C:\work\extra"),
+            std::path::PathBuf::from(r"\\?\UNC\server\share\extra"),
+            std::path::PathBuf::from(r"\\?\C:\work\extra"),
+        ])
+        .unwrap();
+        assert_eq!(roots, [r"\\?\C:\work\extra", r"\\?\UNC\server\share\extra"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writable_roots_reject_non_utf8_paths() {
+        use std::os::unix::ffi::OsStringExt;
+        let roots = vec![std::path::PathBuf::from(std::ffi::OsString::from_vec(
+            vec![b'/', 0xff],
+        ))];
+        let error = dsh_writable_roots(&roots).unwrap_err();
+        assert_eq!(error.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
     }
 }

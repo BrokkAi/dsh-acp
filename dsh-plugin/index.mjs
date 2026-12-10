@@ -10,6 +10,7 @@
  */
 
 import { createRequire } from 'node:module'
+import { realpathSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -115,6 +116,7 @@ export function apply(ctx) {
   let initialized = false
   let initialization
   const mcpFibers = new Map()
+  const writableRootDisposers = new Map()
 
   const ensureInitialized = async (cwd) => {
     if (initialized) return
@@ -139,6 +141,73 @@ export function apply(ctx) {
     if (rec === undefined) throw new Error(`unknown session: ${id}`)
     server.assertLiveAgent(rec, id)
     return rec.handle.agent
+  }
+
+  const disposeDisposers = (disposers) => {
+    let firstError
+    for (const dispose of disposers) {
+      try {
+        dispose()
+      } catch (error) {
+        firstError ??= error
+      }
+    }
+    if (firstError !== undefined) throw firstError
+  }
+
+  const disposeAdditionalRoots = (id) => {
+    const disposers = writableRootDisposers.get(id) ?? []
+    writableRootDisposers.delete(id)
+    disposeDisposers(disposers)
+  }
+
+  // Rust canonicalization yields `\\?\` verbatim paths on Windows, while
+  // `fs.realpathSync.native` strips that prefix for standard paths and retains
+  // it for some long/volume paths. Align only a matching verbatim prefix so
+  // symlink or junction swaps still fail closed with SANDBOX_INVALID_ROOT.
+  const matchWindowsVerbatimSpelling = (dir) => {
+    if (process.platform !== 'win32') return dir
+    let physical
+    try {
+      physical = realpathSync.native(dir)
+    } catch {
+      return dir
+    }
+    if (path.win32.relative(dir, physical) === '') return dir
+    const stripped = dir.startsWith('\\\\?\\UNC\\')
+      ? `\\\\${dir.slice(8)}`
+      : (dir.startsWith('\\\\?\\') && /^[A-Za-z]:/.test(dir.slice(4)) ? dir.slice(4) : dir)
+    return path.win32.relative(stripped, physical) === '' ? physical : dir
+  }
+
+  const applyAdditionalRoots = (id, agent, rawRoots) => {
+    if (rawRoots !== undefined && (!Array.isArray(rawRoots)
+      || rawRoots.some((root) => typeof root !== 'string' || root.length === 0))) {
+      throw new TypeError('additionalWritableRoots must be an array of non-empty strings')
+    }
+    const roots = rawRoots ?? []
+    if (roots.length === 0) {
+      disposeAdditionalRoots(id)
+      return
+    }
+    const policy = ctx.get('sandboxPolicy')
+    if (policy === undefined) throw new Error('sandbox policy is not composed in this DSH profile')
+    const next = []
+    try {
+      for (const dir of roots) {
+        next.push(policy.registerWritableRoot(agent.session, matchWindowsVerbatimSpelling(dir)))
+      }
+    } catch (error) {
+      try {
+        disposeDisposers(next)
+      } catch {
+        // The registration failure propagates; cleanup must not replace it.
+      }
+      throw error
+    }
+    const previous = writableRootDisposers.get(id) ?? []
+    writableRootDisposers.set(id, next)
+    disposeDisposers(previous)
   }
 
   const selectModel = (agent, params) => {
@@ -239,11 +308,13 @@ export function apply(ctx) {
           if (presets === undefined) throw new Error('permission presets are not composed in this DSH profile')
           presets.set(agent.session, preset)
         }
+        const options = await configOptions(agent)
+        applyAdditionalRoots(id, agent, params?.additionalWritableRoots)
         return {
           sessionId: id,
           cwd,
           model: selection,
-          configOptions: await configOptions(agent),
+          configOptions: options,
         }
       }
       case 'dsh/session/resume': {
@@ -264,7 +335,9 @@ export function apply(ctx) {
           if (presets === undefined) throw new Error('permission presets are not composed in this DSH profile')
           presets.set(agent.session, preset)
         }
-        return { configOptions: await configOptions(agent), model: selection }
+        const options = await configOptions(agent)
+        applyAdditionalRoots(id, agent, params?.additionalWritableRoots)
+        return { configOptions: options, model: selection }
       }
       case 'dsh/session/fork': {
         const sourceId = sessionId(params?.sourceSessionId)
@@ -273,54 +346,73 @@ export function apply(ctx) {
         if (typeof cwd !== 'string' || cwd.length === 0) throw new TypeError('cwd is required')
         await ensureInitialized(cwd)
         const sourceWasLive = record(sourceId) !== undefined
-        if (!sourceWasLive) await server.resume({ sessionId: sourceId })
-        const source = liveAgent(sourceId)
-        const events = source.session.snapshotEvents()
-        const boundary = typeof params?.boundary === 'number' ? params.boundary : events.at(-1)?.seq
-        const seed = boundary === undefined ? [] : buildForkSeed(events, boundary)
-        const selection = modelSelection(params)
-        const handle = await ctx.agents.create({
-          sessionId: childId,
-          meta: {
-            cwd,
-            parentSession: sourceId,
-            isSeeded: boundary !== undefined,
-          },
-          ...boundary === undefined ? {} : {
-            seed,
-            inheritedEventCount: boundary + 1,
-            parentSource: {
-              sessionId: sourceId,
-              endSeq: boundary + 1,
+        let selection
+        try {
+          if (!sourceWasLive) await server.resume({ sessionId: sourceId })
+          const source = liveAgent(sourceId)
+          const events = source.session.snapshotEvents()
+          const boundary = typeof params?.boundary === 'number' ? params.boundary : events.at(-1)?.seq
+          const seed = boundary === undefined ? [] : buildForkSeed(events, boundary)
+          selection = modelSelection(params)
+          const handle = await ctx.agents.create({
+            sessionId: childId,
+            meta: {
+              cwd,
+              parentSession: sourceId,
+              isSeeded: boundary !== undefined,
             },
-          },
-          agentOptions: selection,
-        })
-        if (!sourceWasLive) {
-          const sourceRecord = record(sourceId)
-          server.sessions.delete(sourceId)
-          await sourceRecord?.handle.dispose()
+            ...boundary === undefined ? {} : {
+              seed,
+              inheritedEventCount: boundary + 1,
+              parentSource: {
+                sessionId: sourceId,
+                endSeq: boundary + 1,
+              },
+            },
+            agentOptions: selection,
+          })
+          // Register child before disposing a transiently resumed source so a
+          // source-disposal throw cannot orphan the newly created child handle.
+          server.sessions.set(childId, { handle, failure: undefined, disposal: undefined })
+        } finally {
+          if (!sourceWasLive) {
+            const sourceRecord = record(sourceId)
+            if (sourceRecord !== undefined) {
+              server.sessions.delete(sourceId)
+              server.sessionCreations.delete(sourceId)
+              await sourceRecord.handle.dispose()
+            }
+          }
         }
-        server.sessions.set(childId, { handle, failure: undefined, disposal: undefined })
         const child = liveAgent(childId)
         selectModel(child, params)
+        const options = await configOptions(child)
+        applyAdditionalRoots(childId, child, params?.additionalWritableRoots)
         return {
           sessionId: childId,
           cwd,
           model: selection,
-          configOptions: await configOptions(child),
+          configOptions: options,
         }
       }
       case 'dsh/session/close': {
         const id = sessionId(params?.sessionId)
         const rec = record(id)
-        if (rec === undefined) return {}
         const fibers = mcpFibers.get(id) ?? []
         mcpFibers.delete(id)
+        let rootError
+        try {
+          disposeAdditionalRoots(id)
+        } catch (error) {
+          rootError = error
+        }
         await Promise.allSettled(fibers.map((fiber) => fiber.dispose()))
-        server.sessions.delete(id)
-        server.sessionCreations.delete(id)
-        await rec.handle.dispose()
+        if (rec !== undefined) {
+          server.sessions.delete(id)
+          server.sessionCreations.delete(id)
+          await rec.handle.dispose()
+        }
+        if (rootError !== undefined) throw rootError
         return {}
       }
       case 'dsh/session/delete': {
@@ -328,6 +420,12 @@ export function apply(ctx) {
         const rec = record(id)
         const fibers = mcpFibers.get(id) ?? []
         mcpFibers.delete(id)
+        let rootError
+        try {
+          disposeAdditionalRoots(id)
+        } catch (error) {
+          rootError = error
+        }
         await Promise.allSettled(fibers.map((fiber) => fiber.dispose()))
         if (rec !== undefined) {
           server.sessions.delete(id)
@@ -337,9 +435,11 @@ export function apply(ctx) {
         const persistence = ctx.get('sessionPersistence')
         if (persistence === undefined) throw new Error('session persistence is not composed')
         const snapshot = await persistence.stat(id)
-        if (snapshot === undefined) return {}
-        const target = persistence.locate(snapshot.header)
-        await rm(path.dirname(target.path), { recursive: true, force: true })
+        if (snapshot !== undefined) {
+          const target = persistence.locate(snapshot.header)
+          await rm(path.dirname(target.path), { recursive: true, force: true })
+        }
+        if (rootError !== undefined) throw rootError
         return {}
       }
       case 'dsh/session/list': {

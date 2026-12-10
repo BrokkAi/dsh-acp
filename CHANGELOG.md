@@ -8,6 +8,13 @@ All notable changes to `dsh-acp` are recorded here. The format follows
 
 ## 0.8.4 - 2026-12-04
 
+### Added
+
+- ACP `additionalDirectories` is advertised and supported on session
+  open/load/resume/fork in both protocol versions: directories are
+  canonicalized to physical paths, stored, reported by `session/list`, and
+  registered as per-session writable roots with the DSH sandbox.
+
 ### Fixed
 
 - Mark a completed nonempty final assistant reply with the AIR final-answer
