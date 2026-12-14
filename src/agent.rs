@@ -3625,7 +3625,7 @@ pub(crate) fn dsh_token_usage(usage: &Value) -> TokenUsage {
 /// added to the session total and never replaces it. `context_used` instead
 /// follows the last call, which is the fill the next request would send.
 ///
-/// DSH 0.2.2-rc.5 settles a successful step exactly once. A failed attempt is
+/// DSH 0.3.0-rc.2 settles a successful step exactly once. A failed attempt is
 /// recorded as `assistant/attempt`, not another `assistant/message`, and a
 /// restored session's seed events never publish on `session/event`, so these
 /// samples are disjoint and accumulating them cannot double-count a step.

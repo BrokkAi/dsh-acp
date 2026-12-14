@@ -21,7 +21,7 @@ use tokio::{
 };
 
 const DSH_PACKAGE: &str = "@deepseek-ai/dsh";
-pub const PINNED_DSH_VERSION: &str = "0.2.2-rc.5";
+pub const PINNED_DSH_VERSION: &str = "0.3.0-rc.2";
 const PLUGIN_SOURCE: &str = include_str!("../dsh-plugin/index.mjs");
 
 /// Launch configuration for the pinned DSH runtime.

@@ -4,10 +4,10 @@ The public package is `@brokkai/dsh-acp`; its executable is `dsh-acp`.
 `npm/package.json` is a private packaging template. The packager takes the
 version from `Cargo.toml`, removes `private`, and bundles the six verified
 native release binaries with a small Node.js launcher. It includes no npm
-dependencies beyond the exact official `@deepseek-ai/dsh@0.2.2-rc.5` runtime
+dependencies beyond the exact official `@deepseek-ai/dsh@0.3.0-rc.2` runtime
 and no install scripts. The launcher resolves that runtime and its module root
-for the native bridge. Node.js 24.9 or newer is required. Do not publish the
-template directory.
+for the native bridge. Node.js 24.22.3 or newer (or 26.13.1 or newer on the 26
+line) is required. Do not publish the template directory.
 
 ## Release workflow
 

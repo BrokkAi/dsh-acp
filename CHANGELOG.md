@@ -6,6 +6,27 @@ All notable changes to `dsh-acp` are recorded here. The format follows
 
 ## Unreleased
 
+### Changed
+
+- The pinned DeepSeek Harness runtime is now `@deepseek-ai/dsh@0.3.0-rc.2`
+  (was `0.2.2-rc.5`). The runtime declares Node.js `^24.22.3 || >=26.13.1`, so
+  the npm package's `engines.node`, CI, and the documented minimum move from
+  24.9 to match.
+- Updated `agent-client-protocol` and `agent-client-protocol-http` to 5.9.0
+  (ACP schema 1.25.0), and `chrono`, `serde`, `tokio`, and other locked
+  dependencies to their latest compatible releases.
+
+### Fixed
+
+- The runtime plugin imports `buildForkSeed` from the `@deepseek-ai/dsh-session`
+  package root. The `./fork` subpath it used before is no longer exported, and
+  its absence stopped the plugin from loading under the new runtime.
+- A client's removed MCP-over-ACP registration is recognized from either error
+  code: `RESOURCE_NOT_FOUND` (`-32002`), which `agent-client-protocol` 5.8 and
+  later send, or the earlier `-33001`.
+- ACP v2 `usage_update` notifications set `used` and `size` explicitly, as the
+  schema now treats an omitted field as "unchanged".
+
 ## 0.8.4 - 2026-12-04
 
 ### Added

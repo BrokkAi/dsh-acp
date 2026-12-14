@@ -4,9 +4,10 @@ Thank you for helping improve `dsh-acp`.
 
 ## Development setup
 
-Install Rust 1.89 or newer, Python 3.11 or newer, and Node.js 24.9 or newer.
-The runtime is pinned to official DeepSeek Harness `0.2.2-rc.5`. Automated tests
-use a loopback fake Messages API and do not need an API key.
+Install Rust 1.89 or newer, Python 3.11 or newer, and Node.js 24.22.3 or newer
+(or 26.13.1 or newer on the 26 line). The runtime is pinned to official
+DeepSeek Harness `0.3.0-rc.2`. Automated tests use a loopback fake Messages API
+and do not need an API key.
 
 Before submitting a pull request, run:
 
@@ -24,7 +25,7 @@ Install the pinned runtime and run the real-DSH suite when changing session,
 prompt, stream, permission, MCP, or runtime-plugin behavior:
 
 ```bash
-npm install --prefix /tmp/dsh-runtime @deepseek-ai/dsh@0.2.2-rc.5
+npm install --prefix /tmp/dsh-runtime @deepseek-ai/dsh@0.3.0-rc.2
 DSH_ACP_REAL_DSH_JS=/tmp/dsh-runtime/node_modules/@deepseek-ai/dsh/lib/bin.js \
   cargo test --test dsh_acp --test dsh_runtime -- --ignored
 ```

@@ -21,7 +21,7 @@ function fixture(t, withBinary = true) {
   fs.mkdirSync(path.join(runtime, 'lib'), { recursive: true });
   fs.writeFileSync(path.join(runtime, 'package.json'), JSON.stringify({
     name: '@deepseek-ai/dsh',
-    version: '0.2.2-rc.5',
+    version: '0.3.0-rc.2',
     exports: { './package.json': './package.json' },
   }));
   fs.writeFileSync(path.join(runtime, 'lib/bin.js'), '');
