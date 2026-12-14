@@ -7,8 +7,7 @@ use std::{
 };
 
 use agent_client_protocol::{
-    Client, Error,
-    mcp_server::MCP_SERVER_UNAVAILABLE,
+    Client, Error, ErrorCode,
     v1::{
         ConnectionTo,
         schema::{self as v1, EnvVariable, HttpHeader, McpServer},
@@ -36,6 +35,11 @@ const MCP_MAX_TOOLS_PER_PAGE: usize = 512;
 const MCP_MAX_TOOLS: usize = 1024;
 const MCP_MAX_TOOL_PAGES: usize = 100;
 const MCP_MAX_CURSOR_BYTES: usize = 4096;
+
+/// The code `agent-client-protocol` releases before 5.8 sent when a client no
+/// longer served an MCP-over-ACP registration. Later releases send
+/// `ErrorCode::RESOURCE_NOT_FOUND` instead, and a peer may be on either.
+const LEGACY_MCP_SERVER_UNAVAILABLE: i64 = -33001;
 
 /// The ACP connection a session was set up on. Its client serves the
 /// session's MCP-over-ACP servers, in that connection's protocol version.
@@ -186,9 +190,9 @@ impl McpSession {
     /// Lists every server's tools again. A server that fails keeps the tools
     /// its last listing found, none if it was never listed, so it cannot hide
     /// the other servers' tools. An MCP-over-ACP server whose client no longer
-    /// serves it (`-33001`) loses its tools instead, because calling them
-    /// could only fail. The error names each server that failed, after the
-    /// others' tools are stored.
+    /// serves it (`-32002`, or `-33001` from an older peer) loses its tools
+    /// instead, because calling them could only fail. The error names each
+    /// server that failed, after the others' tools are stored.
     pub async fn refresh(&self, cancellation: &CancellationToken) -> Result<(), Error> {
         let mut tools = Vec::new();
         let mut failures = Vec::new();
@@ -298,7 +302,10 @@ fn registration_unavailable(error: &Error) -> bool {
         .as_ref()
         .and_then(|data| data.pointer("/acpError/code"))
         .and_then(Value::as_i64)
-        == Some(i64::from(MCP_SERVER_UNAVAILABLE.value()))
+        .is_some_and(|code| {
+            code == i64::from(ErrorCode::RESOURCE_NOT_FOUND.value())
+                || code == LEGACY_MCP_SERVER_UNAVAILABLE
+        })
 }
 
 /// A `serverId` names one registration, so declaring it twice for a session
@@ -700,8 +707,8 @@ impl AcpTransport {
     }
 
     /// An outer ACP error: the client could not route or run the request, for
-    /// example because the `serverId` is unknown (`-33001`). It also covers a
-    /// client that cancels the request itself.
+    /// example because the `serverId` is unknown (`-32002`, or `-33001` from an
+    /// older peer). It also covers a client that cancels the request itself.
     fn binding_failure(&self, error: Error) -> Error {
         failure(
             format!("MCP-over-ACP client failed the request: {}", error.message),
@@ -1760,6 +1767,25 @@ mod tests {
         .await
         .expect_err("a repeated serverId should be rejected");
         assert_eq!(error.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
+    }
+
+    fn peer_error(code: i64) -> Error {
+        Error::internal_error().data(json!({"acpError": {"code": code, "message": "x"}}))
+    }
+
+    #[test]
+    fn a_removed_registration_is_recognized_from_current_and_older_peers() {
+        // agent-client-protocol 5.8 and later answer a removed registration
+        // with RESOURCE_NOT_FOUND; earlier releases used -33001.
+        assert!(registration_unavailable(&peer_error(-32002)));
+        assert!(registration_unavailable(&peer_error(-33001)));
+        // Other failures leave the server's last tool listing in place.
+        assert!(!registration_unavailable(&peer_error(-32603)));
+        assert!(!registration_unavailable(&peer_error(-33002)));
+        assert!(!registration_unavailable(&Error::internal_error()));
+        assert!(!registration_unavailable(
+            &Error::internal_error().data(json!({"acpError": {"code": "-32002"}}))
+        ));
     }
 
     /// A stdio server that runs `script` with `/bin/sh`, with `args` as `$1`

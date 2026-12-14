@@ -42,7 +42,7 @@ const [
     loadPackage('@deepseek-ai/dsh-sdk-protocol'),
     loadPackage('@deepseek-ai/dsh-sdk-jsonrpc-server'),
     loadPackage('@deepseek-ai/dsh-mcp-client'),
-    loadPackage('@deepseek-ai/dsh-session/fork'),
+    loadPackage('@deepseek-ai/dsh-session'),
   ])
 
 export const Config = Schema.object({})

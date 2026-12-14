@@ -2536,10 +2536,11 @@ impl V2Harness {
             send_update(
                 connection,
                 session_id,
-                SessionUpdate::UsageUpdate(v2::UsageUpdate::new(
-                    runtime.snapshot().await.context_used,
-                    CONTEXT_WINDOW,
-                )),
+                SessionUpdate::UsageUpdate(
+                    v2::UsageUpdate::new()
+                        .used(runtime.snapshot().await.context_used)
+                        .size(CONTEXT_WINDOW),
+                ),
             )?;
             // A response cut off by the token cap is not a finished answer. The
             // tool calls it carries are half-written, so they must not run, and
@@ -3924,10 +3925,11 @@ async fn apply_v2_dsh_notification(
                     send_update(
                         connection,
                         session_id,
-                        SessionUpdate::UsageUpdate(v2::UsageUpdate::new(
-                            record.context_used,
-                            CONTEXT_WINDOW,
-                        )),
+                        SessionUpdate::UsageUpdate(
+                            v2::UsageUpdate::new()
+                                .used(record.context_used)
+                                .size(CONTEXT_WINDOW),
+                        ),
                     )?;
                 }
                 "turn/end" => {
@@ -4147,7 +4149,11 @@ fn replay_history(
     send_update(
         connection,
         &v2_session_id(&record.id),
-        SessionUpdate::UsageUpdate(v2::UsageUpdate::new(record.context_used, CONTEXT_WINDOW)),
+        SessionUpdate::UsageUpdate(
+            v2::UsageUpdate::new()
+                .used(record.context_used)
+                .size(CONTEXT_WINDOW),
+        ),
     )
 }
 

@@ -64,7 +64,7 @@ for await (const line of rl) {
   process.stdout.write(JSON.stringify({
     jsonrpc: '2.0',
     id: request.id,
-    result: { runtime: '@deepseek-ai/dsh', version: '0.2.2-rc.5' }
+    result: { runtime: '@deepseek-ai/dsh', version: '0.3.0-rc.2' }
   }) + '\\n');
 }
 `);

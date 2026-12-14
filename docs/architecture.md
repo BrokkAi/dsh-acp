@@ -39,7 +39,7 @@ Each ACP connection has a lazy DSH runtime provider.
    stock SDK protocol server and inserts the `dsh-acp` runtime plugin.
 3. It sets the pinned runtime's module root, DSH home, credential environment,
    and API base URL.
-4. It performs `dsh/hello` and verifies the exact `0.2.2-rc.5` version.
+4. It performs `dsh/hello` and verifies the exact `0.3.0-rc.2` version.
 
 DSH is started only when the first session/list/new/resume or prompt needs it.
 ACP `initialize` itself remains cheap.

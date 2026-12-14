@@ -25,7 +25,7 @@ permissions, MCP clients, and session persistence.
 The runtime is pinned to the exact official release:
 
 ```text
-@deepseek-ai/dsh 0.2.2-rc.5
+@deepseek-ai/dsh 0.3.0-rc.2
 ```
 
 The npm package installs that release and resolves its runtime modules for the
@@ -69,8 +69,9 @@ See [ACP support](docs/acp-support.md) for the exact surface and limitations.
 
 ## Install
 
-The npm package requires Node.js 24.9 or newer and bundles the native bridge
-for macOS, Linux, and Windows on x64 and arm64:
+The npm package requires Node.js 24.22.3 or newer (or 26.13.1 or newer on the
+26 line), as the DSH runtime does, and bundles the native bridge for macOS,
+Linux, and Windows on x64 and arm64:
 
 ```bash
 npm install -g @brokkai/dsh-acp
@@ -92,7 +93,7 @@ supported.
 To build from source, install Rust 1.89 or newer and the pinned DSH release:
 
 ```bash
-npm install -g @deepseek-ai/dsh@0.2.2-rc.5
+npm install -g @deepseek-ai/dsh@0.3.0-rc.2
 cargo install --git https://github.com/BrokkAi/dsh-acp
 ```
 
@@ -158,7 +159,7 @@ DSH runtime options:
 The npm launcher supplies the pinned DSH JavaScript entry point and module
 root automatically. `DSH_ACP_DSH_COMMAND` and `DSH_ACP_DSH_JS` can override the
 launcher for development, but the reported version must still be
-`0.2.2-rc.5`.
+`0.3.0-rc.2`.
 
 ## Session storage
 
